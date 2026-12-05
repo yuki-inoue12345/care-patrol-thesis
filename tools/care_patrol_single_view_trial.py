@@ -82,9 +82,12 @@ def main():
     p.add_argument('--model', required=True)
     p.add_argument('--seconds', type=float, default=35.)
     p.add_argument('--torch-threads', type=int, default=2, help='0 preserves PyTorch default')
+    p.add_argument('--display-hz', type=float, default=10.)
     p.add_argument('--box-max-age', type=float, default=.5)
     p.add_argument('--record', type=Path, help='optional annotated MJPG AVI; off for benchmark')
     args = p.parse_args()
+    if not 1 <= args.display_hz <= 30:
+        p.error('display-hz must be between 1 and 30')
     if not 5 <= args.seconds <= 600 or args.torch_threads < 0 or not .1 <= args.box_max_age <= 1:
         p.error('invalid duration, threads, or box age')
     if args.record and (args.record.suffix.lower() != '.avi' or args.record.exists()):
@@ -101,7 +104,7 @@ def main():
           'torch_threads': torch.get_num_threads(), 'torch_interop': torch.get_num_interop_threads(),
           'opencv_threads': cv2.getNumThreads(), 'logical_cpus': os.cpu_count(),
           'recording': bool(args.record), 'confidence': .5, 'imgsz': 640,
-          'inference_target_hz': 5, 'box_max_age_sec': args.box_max_age}), flush=True)
+          'display_target_hz': args.display_hz, 'inference_target_hz': 5, 'box_max_age_sec': args.box_max_age}), flush=True)
     detector = YoloPersonDetector(args.model, .5, 640)
     stop = Event()
     raw, analyzed = Latest(), Latest()
@@ -186,6 +189,7 @@ def main():
     last_displayed = 0
     valid_boxes_frames = 0
     next_rate = first
+    next_display = first
     rates = [0.,0.,0.]
     try:
         if rec:
@@ -198,13 +202,14 @@ def main():
             if now >= next_rate:
                 rates = [rate(metrics[k][-60:]) for k in ('capture','inference','display')]
                 next_rate = now+1
-            if item:
+            if item and now >= next_display:
                 seq, stamp, frame = item
                 if seq != last_displayed or now-stamp > .5:
                     start = monotonic()
                     image, valid = overlay(frame, stamp, analyzed_item[2] if analyzed_item else None,
                                            start, args.box_max_age, *rates)
                     cv2.imshow(name, image)
+                    next_display = now + 1.0 / args.display_hz
                     if seq != last_displayed:
                         metrics['display'].append(monotonic())
                         metrics['display_age_ms'].append((monotonic()-stamp)*1000)
@@ -216,7 +221,7 @@ def main():
                                 record_queue.put_nowait((seq,stamp,image))
                             except Full:
                                 recording['dropped'] += 1
-            if cv2.waitKey(5)&0xff in (ord('q'), 27):
+            if cv2.waitKey(10)&0xff in (ord('q'), 27):
                 break
             if cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE)<1:
                 break
