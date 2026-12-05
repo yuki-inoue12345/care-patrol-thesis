@@ -11,6 +11,8 @@ person_stop_guard:
     camera_fps: 30.0
     yolo_model: /absolute/path/to/yolo11n.pt
     confidence: 0.5
+    # Optional diagnostics only; no image-size filtering.
+    preview_directory: ''
     yolo_image_size: 640
     required_consecutive_frames: 3
     processing_rate_hz: 5.0

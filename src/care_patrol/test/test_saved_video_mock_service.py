@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -606,6 +607,7 @@ class TestSavedVideoWithMockPauseService(unittest.TestCase):
                 detector = AlwaysPersonDetector()
                 timeout = 10.0
 
+            preview_path = Path(directory) / 'preview'
             service_name = '/care_patrol_test/set_paused'
             stop_topic = '/care_patrol_test/stop'
             odometry_topic = '/care_patrol_test/odom'
@@ -614,6 +616,7 @@ class TestSavedVideoWithMockPauseService(unittest.TestCase):
                 detector=detector,
                 parameter_overrides=[
                     Parameter('input_mode', value='video'),
+                    Parameter('preview_directory', value=str(preview_path)),
                     Parameter('video_path', value=str(video_path)),
                     Parameter('required_consecutive_frames', value=3),
                     Parameter('processing_rate_hz', value=20.0),
@@ -656,6 +659,13 @@ class TestSavedVideoWithMockPauseService(unittest.TestCase):
                 guard.destroy_node()
                 mock.destroy_node()
                 executor.shutdown()
+            event = json.loads((preview_path / 'stop_event.json').read_text())
+            self.assertTrue(event['triggered'])
+            self.assertEqual(event['consecutive'], 3)
+            self.assertTrue((preview_path / 'stop_raw.jpg').is_file())
+            self.assertTrue((preview_path / 'stop_annotated.jpg').is_file())
+            if integration_video and integration_model:
+                self.assertTrue(event['boxes'])
 
     def test_prompt_and_recording_start_only_after_stop_confirmation(self):
         with tempfile.TemporaryDirectory() as directory:

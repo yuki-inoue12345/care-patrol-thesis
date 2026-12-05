@@ -36,6 +36,8 @@ class GuardHarness:
         self.monitoring_startup_timeout_sec = 10.0
         self.state = StopState.MONITORING
         self._destroy_started = False
+        self._preview = None
+        self._preview_sequence = 0
         self._ready = warmed
         self._ready_published = True
         self._readiness_generation = 1
@@ -298,3 +300,32 @@ def test_shutdown_discards_pending_response(runtime):
     stop(launcher, True)
     assert launcher.gate.state is LauncherState.CLOSED
     launcher.create_subscription.assert_not_called()
+
+
+@pytest.mark.parametrize('height', [20, 80, 250])
+def test_person_size_never_changes_stop_condition(height):
+    from care_patrol.person_preview import make_box
+
+    guard = GuardHarness(warmed=True)
+    box = make_box((100, 100, 150, 100 + height), 0.9, 640, 480)
+    guard._detector.detect.return_value = DetectionObservation(True, 0.9, 1, (box,))
+    with patch('care_patrol.person_stop_guard.monotonic', return_value=10.1):
+        guard._process_frame()
+    assert guard._try_dispatch_pause.called
+    assert guard._gate.latched
+
+
+def test_preview_failure_does_not_prevent_pause_dispatch():
+    guard = GuardHarness(warmed=True)
+    guard._preview = Mock()
+
+    def fail_preview(*args, **kwargs):
+        assert guard._try_dispatch_pause.call_count == 1
+        raise OSError('injected preview failure')
+
+    guard._preview.submit.side_effect = fail_preview
+    with patch('care_patrol.person_stop_guard.monotonic', return_value=10.1):
+        guard._process_frame()
+    assert guard._gate.latched
+    assert guard._try_dispatch_pause.call_count == 1
+    assert guard._preview.submit.call_count == 1

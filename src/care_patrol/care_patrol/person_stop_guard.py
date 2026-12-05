@@ -24,6 +24,11 @@ from care_patrol.audio_interaction import (
     InteractionState,
     SingleInteractionSequence,
 )
+from care_patrol.person_preview import (
+    make_box,
+    PersonBox,
+    PreviewWriter,
+)
 import cv2
 from nav_msgs.msg import Odometry
 import rclpy
@@ -63,6 +68,7 @@ class DetectionObservation:
     detected: bool
     max_confidence: float = 0.0
     count: int = 0
+    boxes: tuple[PersonBox, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,19 +308,29 @@ class YoloPersonDetector:
             return DetectionObservation(False)
         boxes = results[0].boxes
         confidences = [float(value) for value in boxes.conf.detach().cpu().tolist()]
-        person_confidences = [
-            confidence
-            for class_id, confidence in zip(
-                boxes.cls.detach().cpu().tolist(), confidences
-            )
+        classes = boxes.cls.detach().cpu().tolist()
+        person_indices = [
+            i for i, (class_id, confidence) in enumerate(zip(classes, confidences))
             if int(class_id) == 0 and confidence >= self._confidence
         ]
-        if not person_confidences:
+        if not person_indices:
             return DetectionObservation(False)
+        # Geometry is optional evidence; absence must not suppress detection.
+        person_boxes = []
+        try:
+            height, width = frame.shape[:2]
+            coords = boxes.xyxy.detach().cpu().tolist()
+            for i in person_indices:
+                box = make_box(coords[i], confidences[i], width, height)
+                if box is not None:
+                    person_boxes.append(box)
+        except (AttributeError, TypeError, ValueError, IndexError, RuntimeError):
+            person_boxes = []
         return DetectionObservation(
             True,
-            max_confidence=max(person_confidences),
-            count=len(person_confidences),
+            max_confidence=max(confidences[i] for i in person_indices),
+            count=len(person_indices),
+            boxes=tuple(person_boxes),
         )
 
 
@@ -496,6 +512,8 @@ class PersonStopGuard(Node):
         self._ready_published = False
         self._readiness_generation = 0
         self._destroy_started = False
+        self._preview = None
+        self._preview_sequence = 0
 
         self._gate = ConsecutivePersonGate(self.required_consecutive_frames)
         self._confirmation = StopConfirmationTracker(
@@ -583,6 +601,11 @@ class PersonStopGuard(Node):
                 )
             raise
 
+        if self.preview_directory:
+            try:
+                self._preview = PreviewWriter(self.preview_directory)
+            except Exception as exc:
+                self.get_logger().error(f'preview unavailable; stop logic unchanged: {exc}')
         self._monitor_started_at = monotonic()
         self._processing_timer = self.create_timer(
             1.0 / self.processing_rate_hz, self._process_frame
@@ -620,6 +643,7 @@ class PersonStopGuard(Node):
             ('camera_fps', 30.0),
             ('yolo_model', 'yolo11n.pt'),
             ('confidence', 0.5),
+            ('preview_directory', ''),
             ('yolo_image_size', 640),
             ('required_consecutive_frames', 3),
             ('processing_rate_hz', 5.0),
@@ -664,7 +688,7 @@ class PersonStopGuard(Node):
             'odometry_topic', 'readiness_topic', 'person_check_mode',
             'prompt_text', 'prompt_audio_path', 'audio_player_command',
             'recording_command', 'recording_device',
-            'recording_output_directory',
+            'recording_output_directory', 'preview_directory',
         ):
             setattr(self, name, str(self.get_parameter(name).value))
         for name in (
@@ -897,7 +921,8 @@ class PersonStopGuard(Node):
                 self._first_inference_succeeded = True
                 if not self._update_readiness():
                     return
-                if self._gate.observe(observation.detected):
+                triggered = self._gate.observe(observation.detected)
+                if triggered:
                     self._person_confirmed_at = now
                     self.get_logger().warning(
                         f'person condition met: confidence={observation.max_confidence:.3f}, '
@@ -905,6 +930,24 @@ class PersonStopGuard(Node):
                     )
                     self._set_state(StopState.WAITING_FOR_SERVICE, 'person stop latched')
                     self._try_dispatch_pause()
+                self._preview_sequence += 1
+                meta = {
+                    'sequence': self._preview_sequence,
+                    'monotonic_sec': now,
+                    'detected': observation.detected,
+                    'count': observation.count,
+                    'confidence': observation.max_confidence,
+                    'consecutive': self._gate.consecutive_frames,
+                    'required': self._gate.required_frames,
+                    'state': self.state.value,
+                    'triggered': triggered,
+                }
+            # No image I/O or encoding under the status lock or before dispatch.
+            if self._preview is not None:
+                try:
+                    self._preview.submit(frame, observation, meta, event=triggered)
+                except Exception as exc:
+                    self.get_logger().error(f'preview submit failed: {exc}')
         finally:
             # Closing camera input can also block; it must not own the status lock.
             try:
@@ -1207,6 +1250,8 @@ class PersonStopGuard(Node):
             # No concurrent release/destroy while a native camera/YOLO call owns it.
             raise RuntimeError('frame processing has not exited; physical safety handoff required')
         self._close_input()
+        if self._preview is not None:
+            self._preview.close()
         if self._interaction is not None:
             try:
                 self._interaction.close()
