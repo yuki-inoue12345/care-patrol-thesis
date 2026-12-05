@@ -15,6 +15,7 @@ setup(
          ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
+        ('share/' + package_name + '/sounds', glob('sounds/*.wav')),
     ],
     install_requires=['setuptools'],
     tests_require=['pytest'],
@@ -26,6 +27,7 @@ setup(
     entry_points={
         'console_scripts': [
             'person_stop_guard = care_patrol.person_stop_guard:main',
+            'thesis_launcher = care_patrol.thesis_launcher:main',
         ],
     },
 )

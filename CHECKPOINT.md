@@ -1,89 +1,129 @@
 # CHECKPOINT
 
-- Current Phase: NUC GitHub配置準備完了; NUC network到達不能のためREAD-ONLY確認・clone待ち
-- Completed:
-  - archive sourceを変更せず `robotbase_bt_nodes`、`robotbase_bringup`、`robotbase_waypoint` を専用overlayへbuild
-  - `waypoint_follow.py` SHA256 `bdec94385f670b493640397cec2135fbf2bf8e0bb9d46e2f5074f47292ca1a29`を再照合
-  - 実Followerが模擬NavigateToPoseへgoal送信
-  - 保存動画＋YOLO11nの3連続person検出から実Follower `set_paused(true)`を1回だけ呼出
-  - 実FollowerのNav2 cancel、zero Twist、0.5秒後の `/stop=true`、manual pause維持を確認
-  - 模擬静止Odometryと `/stop=true` の両方でのみguardが `STOP_CONFIRMED`
-  - cancel拒否＋走行Odometryでは `REQUEST_ACCEPTED_UNCONFIRMED` を維持
-  - 人物なし、service不在、service応答timeout、古い停止観測、カメラ不在の否定系試験
-  - service明示拒否と停止観測片側欠落の否定系試験
-  - guard終了後も `data=False`、追加goal、自動再開がないことを確認
-  - 実Follower mainのSIGINT/SIGTERM正常cleanupと未解決cancel時の異常cleanupを確認
-  - 起動時`/stop=false` one-shotが外部observerへ届かないDDS discovery競合を記録
-  - 保存動画の最初のpositive frameを基準に検出・service・模擬停止時刻を計測
-  - navigation modeの実機READ-ONLY確認手順とNUC最終checklistを文書化
-  - Ultralyticsを開発PC確認済みの8.4.47へ固定
-  - NUC移植用config・依存・構築・起動手順を文書化
-- Not completed:
-  - C920実映像（開発PCに未接続）
-  - 実Nav2、実motor controller、物理停止、停止距離
-  - 実機ROS networkへの接続または本番pause service call（未実施・未許可）
-  - `NavigateThroughPoses`のROS通信統合（依存buildと既存unit testはPASS）
-  - 実機muxでのFollower起動時one-shot `/stop=false`受信挙動
-  - 実機NUCへのSSH（2026-10-27再試行: mDNSは`172.22.25.94`へ解決したが
-    ARP `FAILED`、TCP/22・SSHは`No route to host`。過去IPも同様）
-  - 現在の`/home/koko-chan-nuc/inoueyuki_ws`構成確認、clone、NUC build/test
-- Files modified or added by this task:
-  - `src/care_patrol/package.xml`
-  - `src/care_patrol/requirements.txt`
-  - `src/care_patrol/config/person_stop_guard_nuc.yaml`
-  - `src/care_patrol/test/fixtures/integration_waypoints.yaml`
-  - `src/care_patrol/test/test_real_waypoint_integration.py`
-  - `src/care_patrol/test/test_follower_main_shutdown.py`
-  - `src/care_patrol/test/test_person_stop_guard.py`
-  - `src/care_patrol/test/test_saved_video_mock_service.py`
-  - `docs/development_pc_waypoint_integration.md`
-  - `docs/nuc_migration.md`
-  - `docs/nuc_inoueyuki_ws_deployment.md`
-  - `docs/pre_nuc_final_checklist.md`
-  - `docs/real_robot_validation.md`
-  - `docs/reuse_inventory.md`
-  - `docs/source_manifest.md`
-  - `CHECKPOINT.md`
-- Generated development-only overlays:
-  - `build/robot_integration/`
-  - `install/robot_integration/`
-  - `log/robot_integration_build/`
-- Test results:
-  - `care_patrol` standard pytest: 15 passed, 6 explicit integration tests skipped by default
-  - `colcon test --packages-select care_patrol`: 21 tests, 0 errors, 0 failures, 6 skipped
-  - explicit real-Follower integration: 3 passed
-  - explicit Follower main lifecycle integration: 3 passed
-  - `ament_flake8 --config src/care_patrol/setup.cfg`: no problems found
-  - archive `robotbase_waypoint` existing tests: 77 passed, 8 fork warnings
-  - archive `robotbase_bt_nodes` CTest: 1 passed
-- Latest integration metrics:
-  - video: 29.739 FPS metadata, guard configured 10.0 FPS
-  - confidence: 0.887799, people: 2, consecutive frames: 3
-  - mean YOLO inference: 93.539 ms, inference-only 10.691 FPS
-  - observed processing to latch: 7.390 FPS
-  - first positive frame inference start to 3-frame latch: 0.287 sec
-  - first positive frame inference start to service request: 0.288 sec
-  - service request to simulated stop confirmation: 0.582 sec
-  - first positive frame inference start to simulated stop confirmation: 0.869 sec
-  - total guard start to simulated stop confirmation: 0.989 sec
-- Safety interpretation:
-  - simulated stop confirmation is not a physical robot stop
-  - mock cancel rejection staying UNCONFIRMED is a safety-path PASS, not a stop-success PASS
-  - resolved manual pause followed by Follower SIGINT/SIGTERM publishes `/stop=false`; use physical safety handoff before stopping it
-  - startup `/stop=false` is a VOLATILE one-shot and was not externally observed in three subprocess trials
-  - production Robot, Nav2 and Camera V7 source/config were not changed
-- Existing workspace state:
-  - 実行環境がworkspace直下の空`.git`をREAD-ONLYで予約しているため、rootでは
-    `git init`できない
-  - 独立Git checkoutは`local_repositories/care-patrol-thesis`、Private remoteは
-    `https://github.com/yuki-inoue12345/care-patrol-thesis`
-  - 初回source snapshot commitは`31febab4665efa06a4649e40e9be18c4b89585eb`
-  - 中チャレは別repository `yuki-inoue12345/nakanoshima-robot-challenge`
-  - Camera project assets and robot archive were used READ-ONLY
-- Next exact action:
-  - NUCと同一networkへ接続し、
-    [docs/nuc_inoueyuki_ws_deployment.md](docs/nuc_inoueyuki_ws_deployment.md)の
-    READ-ONLY確認を実行する
-  - 衝突なしの場合だけ`inoueyuki_ws/care_patrol_overlay/repo`へPrivate repositoryをcloneし、
-    commit `d9d06a574948ffa2014c196b9b15f15523da86f3`をdetached checkoutする
-  - NUCでは隔離build/test、保存動画、C920＋模擬serviceの順に確認し、実service callは行わない
+- Current Phase: 2026-12-05 Launcher異常系3件の追加修正。独立unit/mock試験済み、開発PCでのROS回帰試験・実音声機器・実機走行待ち
+- Starting HEAD: `3c14998c135ee9eacdd20e05b4c4de1a9c4e46be`
+- Scope/Safety:
+  - 開発PCのみ。実機NUC、Nav2、本番pause serviceへ未接続
+  - 中之島、Waypoint Follower、Camera V7/V8 sourceはREAD-ONLY
+  - push、merge、commit、自動再開、速度指令追加は未実施
+
+## Completed
+
+- 開始時repositoryがcleanでorigin/mainと一致することを確認
+- 既存`person_stop_guard.py`、test、過去結果、Follower契約、カメラ管理を監査
+- 現在のFollowerでも`~/set_paused`の名前・型・manual pause契約が維持されることを確認
+- 中之島V7/V8のlocal WAV＋cvlc再生方式を調査
+- `/care_patrol/person_stop_guard/ready`をRELIABLE/TRANSIENT_LOCALで追加
+- camera FPSをparameter化。cameraとmicrophone deviceを分離
+- non-zero header stampの古い/未来Odometryを停止根拠から除外
+- 職員判定接続点を追加。本番安全側`disabled`と試験用`confirmed_test`を分離
+- 固定WAVの1回再生、process完了status監視、完了後だけ録音する状態機械を追加
+- `arecord`録音時間（初期10秒）、device、rate、channels、保存先をparameter化
+- timestamp＋UUIDでfilename重複を防止
+- WAVの存在、format、duration、data bytes検証を追加
+- playback/recording失敗を正常完了から分離し、自動retry・自動再開を禁止
+- `/stop=false`、移動、`/stop`/Odometry途絶で停止確認を失効し、音声中は安全異常として中断
+- 実FollowerのRELIABLE/VOLATILE/depth 10、manual pause時10 Hz再送契約を確認
+- playback/recordingにmonotonic watchdog、terminate/kill/waitを追加
+- ready条件を初回frame、初回YOLO、pause service discovery、監視timerへ強化
+- player cleanup失敗時もrecorder、camera、ready、ROS node cleanupを継続
+- 録音中`.wav.part`と検証済み`.wav`を分離し、PCM/rate/channels/widthを照合
+- Odometry受信/header時刻の間隔切れで静止countをresetし、重複・逆順headerを除外
+- zero-stamped Odometryを実機既定で拒否し、隔離mockだけ明示許可できるよう分離
+- WAVのheader宣言量と`readframes()`実読込PCM bytesを照合し、途中切断を拒否
+- GUIなし卒研専用Launcherを追加。Follower constructor→guard準備→Nav2確認→最終再照合→start 1回を強制
+- readiness世代とguard lockで古い情報・commit直前異常を排除し、start hang watchdogを追加
+- 走行中guard障害は既存pause serviceへ1回要求し、人物flowのready=falseと区別
+- Launcher終了は既存Follower `release_stop()`を再利用し、独自速度指令・自動再開を追加しない
+- package installに音声WAVを追加
+- README、architecture、guard手順、監査、試験結果、流用一覧、source manifest、実機手順を更新
+
+## Test results
+
+- 分離実行: `68 passed, 0 failed, 0 skipped`
+  - standard: 59 passed
+  - 実Follower＋mock Nav2＋実YOLO/保存動画: 6 passed
+  - Follower main lifecycle: 3 passed
+- colcon test: `68 tests, 0 errors, 0 failures, 9 skipped`（integrationは別processで有効化）
+- 前回成功51件はすべて再実行しPASS、今回追加17件もPASS
+- flake8、compileall、xmllint、YAML、git diff --check: PASS
+- colcon build: 1 package成功。installed shareにconfigとWAVあり
+- 停止解除、古い観測、音声中stop喪失、移動、Odometry途絶: PASS
+- playback/recording hang、cleanup例外、重複close: PASS
+- camera read失敗、初回YOLO失敗、service不在、終端ready=false: PASS
+- WAV形式不一致、途中file非昇格、正常file昇格: PASS
+- ALSA `null`: 1秒/16 kHz/mono/16-bit、32,000 data bytes、partialなしを確認
+- 実Follower `start()`前にguard ready=true、goal 0件を確認
+- 実Follower＋専用Launcherで準備前goal 0、start 1回、走行後guard faultからpause/cancel/stop holdを確認
+- Launcher実process SIGTERMで既存Follower cleanupのcancel/stop hold/releaseと終了code 0を確認
+- 静止2件→2秒Odometry gap→静止1件でcount=1、停止未確認を確認
+- 正常10秒headerを保持した244-byte切断WAV（実PCM 200 bytes）を拒否し、partial非昇格を確認
+
+## Device findings
+
+- 開発PCに`/dev/video*`なし
+- 開発PCに`/dev/snd/*`なし、`arecord -l`は`no soundcards found`
+- C920実映像、実speaker、C920 microphone、実10秒録音は未確認
+- 同梱WAV: 24 kHz/16-bit/mono、1.557333秒、74,796 bytes
+- WAV SHA256: `b3bfcd201ab44680bc8608211d08baa4f5ef2e99bec4bd26bcc2211e6d781415`
+- 元WAVに文言metadataがなく、この環境では聴覚確認できないため内容確認が必要
+
+## Files added
+
+- `src/care_patrol/care_patrol/audio_interaction.py`
+- `src/care_patrol/test/test_audio_interaction.py`
+- `src/care_patrol/sounds/dousaretandesuka_zundamon.wav`
+- `docs/audit_2026-12-03.md`
+- `docs/development_pc_interaction_result_2026-12-03.md`
+- `docs/audit_remediation_2026-12-04.md`
+- `docs/development_pc_remediation_result_2026-12-04.md`
+- `src/care_patrol/care_patrol/thesis_launcher.py`
+- `src/care_patrol/test/test_thesis_launcher.py`
+- `docs/thesis_launcher.md`
+- `docs/audit_launcher_2026-12-05.md`
+- `docs/development_pc_launcher_result_2026-12-05.md`
+
+## Files modified
+
+- `src/care_patrol/care_patrol/person_stop_guard.py`
+- `src/care_patrol/test/test_saved_video_mock_service.py`
+- `src/care_patrol/config/person_stop_guard.yaml`
+- `src/care_patrol/config/person_stop_guard_nuc.yaml`
+- `src/care_patrol/setup.py`
+- `src/care_patrol/package.xml`
+- `README.md`
+- `docs/architecture.md`
+- `docs/person_stop_guard.md`
+- `docs/real_robot_validation.md`
+- `docs/reuse_inventory.md`
+- `docs/source_manifest.md`
+- `CHECKPOINT.md`
+
+## Not completed / risks
+
+- 実機NUCの現在source/interface、実Nav2、motor、URG、物理停止、停止距離
+- 実speakerでのprompt内容・音量、C920 microphoneのS/N・ハウリング・device名
+- 人物が返答したかの判定、Whisper、発話解析、無応答処理
+- Gemma職員判定本体、距離、接近、追跡、旋回、自動再開
+- readiness topic単体は外部Followerを強制blockしない。卒研用途は専用Launcherを使用する
+- 専用LauncherもDDS断、SIGKILL、pause service/駆動故障を止める物理非常停止ではない
+- 実機Odometryはtimestamp付き`/odom/filtered`を使用し、zero stamp互換経路に依存しない
+
+## Next exact actions
+
+1. [実機検証手順](docs/real_robot_validation.md) Stage 1BをRobot/本番ROS未接続で行う。
+2. C920のcamera by-idとALSA microphone deviceを別々に確定する。
+3. 実機Odometry headerが非zero・単調増加し、1秒以内で継続することをREAD-ONLY確認する。
+4. 同梱WAVの文言、音量、10秒録音、mic抜去異常、resource再openを確認する。
+5. 監督者・非常停止・0.15 m/s以下を用意し、専用LauncherでStage 2〜4後にStage 5を実施する。
+6. 実機試験中も`data=false`を送らず、completed後の停止維持を確認する。
+
+## 2026-12-05 追加修正（レビューアーカイブ基準）
+
+- Camera/YOLOの長時間処理と状態lockを分離。monotonicで初回・以後の監視進捗を期限管理し、遅延結果を破棄。
+- runtime pauseの応答・保持観測期限を管理。受理後のvolatile観測だけを利用し、false・途絶・遅延応答をFAULTへ固定。
+- 音声完了後の停止安全監視も継続。走行開始後のFAULTでは自動終了による停止保持解除を避け、物理的な安全確保と明示的終了を要求。
+- 新規回帰16件を含む59件を、ROS importだけをshimに置換した独立環境で実行しPASS。実ROS通信の再試験ではない。
+- 既存の実Follower統合試験にcamera/inference hangの2ケースを追加（開発PCで未実行）。
+- 前掲の68件成功は修正前の開発PC結果。修正後の全ROS回帰試験・colcon・実機試験は未実施。
+- 適用後は開発PCの隔離ROS環境で全回帰試験を行う。実機へはまだ反映しない。

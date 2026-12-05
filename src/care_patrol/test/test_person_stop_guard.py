@@ -1,6 +1,6 @@
-import unittest
 from pathlib import Path
 import tempfile
+import unittest
 
 from care_patrol.person_stop_guard import (
     AdvisoryCameraLock,
@@ -33,6 +33,8 @@ class TestStopConfirmationTracker(unittest.TestCase):
             stationary_samples=3,
             linear_threshold=0.03,
             angular_threshold=0.05,
+            stop_observation_timeout_sec=0.5,
+            odometry_observation_timeout_sec=1.0,
         )
         self.tracker.mark_request_dispatched()
 
@@ -83,6 +85,162 @@ class TestStopConfirmationTracker(unittest.TestCase):
         self.tracker.observe_odometry(0.0, 0.0)
 
         self.assertFalse(self.tracker.confirmed)
+
+    def test_stop_false_invalidates_hold_and_stationary_accumulation(self):
+        self.tracker.mark_service_accepted()
+        self.tracker.observe_stop_hold(True)
+        self.tracker.observe_odometry(0.0, 0.0)
+        self.tracker.observe_odometry(0.0, 0.0)
+        self.tracker.observe_stop_hold(False)
+        for _ in range(3):
+            self.tracker.observe_odometry(0.0, 0.0)
+
+        self.assertFalse(self.tracker.stop_hold_observed)
+        self.assertEqual(self.tracker.stationary_count, 0)
+        self.assertFalse(self.tracker.confirmed)
+
+    def test_true_after_release_cannot_reuse_old_stationary_samples(self):
+        self.tracker.mark_service_accepted()
+        self.tracker.observe_stop_hold(True)
+        for _ in range(3):
+            self.tracker.observe_odometry(0.0, 0.0)
+        self.assertTrue(self.tracker.confirmed)
+
+        self.tracker.observe_stop_hold(False)
+        self.tracker.observe_stop_hold(True)
+
+        self.assertEqual(self.tracker.stationary_count, 0)
+        self.assertFalse(self.tracker.confirmed)
+
+    def test_observation_freshness_expires_confirmation(self):
+        now = [10.0]
+        tracker = StopConfirmationTracker(
+            require_odometry=True,
+            stationary_samples=1,
+            linear_threshold=0.03,
+            angular_threshold=0.05,
+            stop_observation_timeout_sec=0.5,
+            odometry_observation_timeout_sec=1.0,
+            clock=lambda: now[0],
+        )
+        tracker.mark_request_dispatched()
+        tracker.mark_service_accepted()
+        tracker.observe_stop_hold(True)
+        tracker.observe_odometry(0.0, 0.0)
+        self.assertTrue(tracker.confirmed)
+
+        now[0] = 10.6
+
+        self.assertFalse(tracker.confirmed)
+        self.assertEqual(
+            tracker.safety_issue(), 'stop hold observations stopped'
+        )
+
+    def test_motion_is_reported_as_safety_issue(self):
+        self.tracker.mark_service_accepted()
+        self.tracker.observe_stop_hold(True)
+        for _ in range(3):
+            self.tracker.observe_odometry(0.0, 0.0)
+        self.assertTrue(self.tracker.confirmed)
+
+        self.tracker.observe_odometry(0.2, 0.0)
+
+        self.assertEqual(self.tracker.safety_issue(), 'robot motion was observed')
+
+    def test_odometry_gap_resets_stationary_sequence(self):
+        now = [10.0]
+        tracker = StopConfirmationTracker(
+            require_odometry=True,
+            stationary_samples=3,
+            linear_threshold=0.03,
+            angular_threshold=0.05,
+            stop_observation_timeout_sec=3.0,
+            odometry_observation_timeout_sec=1.0,
+            clock=lambda: now[0],
+        )
+        tracker.mark_request_dispatched()
+        tracker.mark_service_accepted()
+        tracker.observe_stop_hold(True)
+        tracker.observe_odometry(
+            0.0, 0.0, source_timestamp_ns=10_000_000_000
+        )
+        now[0] = 10.1
+        tracker.observe_stop_hold(True)
+        tracker.observe_odometry(
+            0.0, 0.0, source_timestamp_ns=10_100_000_000
+        )
+
+        now[0] = 12.1
+        tracker.observe_stop_hold(True)
+        tracker.observe_odometry(
+            0.0, 0.0, source_timestamp_ns=12_100_000_000
+        )
+
+        self.assertEqual(tracker.stationary_count, 1)
+        self.assertFalse(tracker.confirmed)
+
+    def test_duplicate_and_reverse_header_stamps_are_not_new_samples(self):
+        now = [20.0]
+        tracker = StopConfirmationTracker(
+            require_odometry=True,
+            stationary_samples=3,
+            linear_threshold=0.03,
+            angular_threshold=0.05,
+            stop_observation_timeout_sec=3.0,
+            odometry_observation_timeout_sec=1.0,
+            clock=lambda: now[0],
+        )
+        tracker.mark_request_dispatched()
+        tracker.mark_service_accepted()
+        tracker.observe_stop_hold(True)
+        self.assertTrue(
+            tracker.observe_odometry(
+                0.0, 0.0, source_timestamp_ns=20_000_000_000
+            )
+        )
+        now[0] = 20.1
+        self.assertFalse(
+            tracker.observe_odometry(
+                0.0, 0.0, source_timestamp_ns=20_000_000_000
+            )
+        )
+        self.assertFalse(
+            tracker.observe_odometry(
+                0.0, 0.0, source_timestamp_ns=19_900_000_000
+            )
+        )
+
+        self.assertEqual(tracker.stationary_count, 1)
+        self.assertFalse(tracker.confirmed)
+
+    def test_old_header_stamp_does_not_refresh_receipt_freshness(self):
+        now = [30.0]
+        tracker = StopConfirmationTracker(
+            require_odometry=True,
+            stationary_samples=1,
+            linear_threshold=0.03,
+            angular_threshold=0.05,
+            stop_observation_timeout_sec=3.0,
+            odometry_observation_timeout_sec=1.0,
+            clock=lambda: now[0],
+        )
+        tracker.mark_request_dispatched()
+        tracker.mark_service_accepted()
+        tracker.observe_stop_hold(True)
+        tracker.observe_odometry(
+            0.0, 0.0, source_timestamp_ns=30_000_000_000
+        )
+        now[0] = 31.1
+        tracker.observe_stop_hold(True)
+
+        self.assertFalse(
+            tracker.observe_odometry(
+                0.0, 0.0, source_timestamp_ns=30_000_000_000
+            )
+        )
+        self.assertEqual(
+            tracker.safety_issue(), 'odometry observations stopped'
+        )
 
 
 class TestCameraOwnership(unittest.TestCase):

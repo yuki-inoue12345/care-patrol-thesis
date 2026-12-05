@@ -2,14 +2,27 @@
 
 import os
 from pathlib import Path
-import threading
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
 from time import monotonic, sleep
 
+from care_patrol.person_stop_guard import (
+    DetectionObservation,
+    PersonStopGuard,
+    StopState,
+    YoloPersonDetector,
+)
+from care_patrol.thesis_launcher import (
+    LauncherState,
+    ThesisLauncherCoordinator,
+)
 import cv2
 from geometry_msgs.msg import TransformStamped, Twist
-from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 import numpy as np
 import pytest
 import rclpy
@@ -24,13 +37,6 @@ from service_msgs.msg import ServiceEventInfo
 from std_msgs.msg import Bool
 from std_srvs.srv import SetBool
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
-
-from care_patrol.person_stop_guard import (
-    DetectionObservation,
-    PersonStopGuard,
-    StopState,
-    YoloPersonDetector,
-)
 
 
 RUN_INTEGRATION = os.environ.get('CARE_PATROL_REAL_WAYPOINT_INTEGRATION') == '1'
@@ -75,6 +81,13 @@ class AlwaysPersonDetector:
 
     def detect(self, _frame):
         return DetectionObservation(True, max_confidence=0.90, count=1)
+
+
+class NeverPersonDetector:
+    """Deterministic empty input for readiness sequencing tests."""
+
+    def detect(self, _frame):
+        return DetectionObservation(False)
 
 
 class EndlessFrameSource:
@@ -194,6 +207,21 @@ class IntegrationObserver(Node):
         self.pause_requests.extend(bool(request.data) for request in message.request)
 
 
+class NoCallPauseService(Node):
+    """Make readiness possible while recording any unexpected request."""
+
+    def __init__(self, service_name):
+        super().__init__('no_call_pause_service')
+        self.requests = []
+        self.service = self.create_service(SetBool, service_name, self._handle)
+
+    def _handle(self, request, response):
+        self.requests.append(bool(request.data))
+        response.success = True
+        response.message = 'unexpected test request'
+        return response
+
+
 def wait_until(predicate, timeout, message):
     """Wait with a clear integration failure instead of an unbounded spin."""
     deadline = monotonic() + timeout
@@ -229,6 +257,276 @@ def create_blank_video(path, frames=20):
             writer.write(np.full((240, 320, 3), 32, dtype=np.uint8))
     finally:
         writer.release()
+
+
+def test_guard_can_become_ready_before_real_follower_start():
+    """Follower service creation must not depend on dispatching the first goal."""
+    waypoint_path = Path(__file__).parent / 'fixtures' / 'integration_waypoints.yaml'
+    rclpy.init(args=[
+        '--ros-args',
+        '-p', f'waypoint_file:={waypoint_path}',
+        '-p', 'navigation_mode:=to_pose',
+        '-p', 'base_frame:=care_patrol_test/base_footprint',
+    ])
+    follower = WaypointFollower()
+    guard = PersonStopGuard(
+        detector=NeverPersonDetector(),
+        frame_source=EndlessFrameSource(),
+        parameter_overrides=[
+            Parameter('input_mode', value='video'),
+            Parameter('video_path', value='/unused/injected-frame-source'),
+            Parameter('processing_rate_hz', value=20.0),
+            Parameter(
+                'pause_service', value='/koko_waypoint_follower/set_paused'
+            ),
+        ],
+    )
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(follower)
+    executor.add_node(guard)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+    try:
+        wait_until(
+            lambda: guard._ready,
+            3.0,
+            'guard did not become ready from the pre-start Follower service',
+        )
+        assert follower.goal_handle is None
+        assert not follower.goal_records
+        assert not follower.manual_paused
+        assert guard.state is StopState.MONITORING
+    finally:
+        executor.remove_node(guard)
+        executor.remove_node(follower)
+        executor.shutdown(timeout_sec=3.0)
+        spin_thread.join(timeout=3.0)
+        guard.destroy_node()
+        follower.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        assert not spin_thread.is_alive()
+
+
+@pytest.mark.parametrize('failure_mode', ['fault', 'camera_hang', 'inference_hang'])
+def test_thesis_launcher_gates_real_follower_and_pauses_on_guard_fault(failure_mode):
+    """Gate start, then exercise the existing pause path during monitor failure."""
+    waypoint_path = Path(__file__).parent / 'fixtures' / 'integration_waypoints.yaml'
+    rclpy.init(args=[
+        '--ros-args',
+        '-p', f'waypoint_file:={waypoint_path}',
+        '-p', 'navigation_mode:=to_pose',
+        '-p', 'base_frame:=care_patrol_test/base_footprint',
+    ])
+    mock_nav = MockNavigateToPose()
+    follower = WaypointFollower()
+    hang_enabled = threading.Event()
+    hang_entered = threading.Event()
+    hang_release = threading.Event()
+
+    class FrameSource(EndlessFrameSource):
+
+        def read(self):
+            if failure_mode == 'camera_hang' and hang_enabled.is_set():
+                hang_entered.set()
+                if not hang_release.wait(timeout=15.0):
+                    raise RuntimeError('mock camera hang release deadline exceeded')
+            return super().read()
+
+    class Detector(NeverPersonDetector):
+
+        def detect(self, frame):
+            if failure_mode == 'inference_hang' and hang_enabled.is_set():
+                hang_entered.set()
+                if not hang_release.wait(timeout=15.0):
+                    raise RuntimeError('mock inference hang release deadline exceeded')
+                return DetectionObservation(True, 0.9, 1)
+            return super().detect(frame)
+
+    guard = PersonStopGuard(
+        detector=Detector(),
+        frame_source=FrameSource(),
+        parameter_overrides=[
+            Parameter('input_mode', value='video'),
+            Parameter('video_path', value='/unused/injected-frame-source'),
+            Parameter('processing_rate_hz', value=20.0),
+            Parameter('monitoring_timeout_sec', value=0.7),
+            Parameter('required_consecutive_frames', value=1),
+            Parameter(
+                'pause_service', value='/koko_waypoint_follower/set_paused'
+            ),
+            Parameter('stop_confirmation_topic', value='/stop'),
+            Parameter('odometry_topic', value='/care_patrol_test/odom'),
+        ],
+    )
+    coordinator = ThesisLauncherCoordinator(follower=follower, guard=guard)
+    executor = MultiThreadedExecutor(num_threads=8)
+    for node in (mock_nav, follower, guard, coordinator):
+        executor.add_node(node)
+    assert mock_nav.goals_received == 0
+    assert coordinator.gate.start_count == 0
+    assert not guard._first_inference_succeeded
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+    try:
+        wait_until(
+            lambda: coordinator.state is LauncherState.RUNNING
+            and mock_nav.goals_received == 1,
+            5.0,
+            'launcher did not start the real Follower after current readiness',
+        )
+        assert guard._ready
+        assert guard.state is StopState.MONITORING
+        assert coordinator.gate.start_count == 1
+        assert follower.goal_handle is not None
+
+        if failure_mode == 'fault':
+            guard._stop_input()
+            guard._set_state(
+                StopState.FAULT,
+                'injected post-start camera/YOLO guard failure',
+                error=True,
+            )
+        else:
+            hang_enabled.set()
+            assert hang_entered.wait(timeout=2.0)
+        wait_until(
+            lambda: follower.manual_paused and mock_nav.cancel_requests == 1,
+            5.0,
+            'launcher did not use the existing Follower pause path on guard fault',
+        )
+        wait_until(
+            lambda: coordinator.state is LauncherState.STOP_HOLD_OBSERVED,
+            3.0,
+            'launcher did not observe the Follower software stop hold',
+        )
+
+        assert coordinator.gate.start_count == 1
+        assert mock_nav.goals_received == 1
+        assert mock_nav.cancel_requests == 1
+        assert not coordinator.terminal_failure
+        if failure_mode != 'fault':
+            assert guard.state is StopState.FAULT
+            hang_release.set()
+            assert guard._frame_idle.wait(timeout=2.0)
+            assert not guard._confirmation.request_dispatched
+            assert mock_nav.cancel_requests == 1
+    finally:
+        hang_release.set()
+        mock_nav.close()
+        assert mock_nav.execution_finished.wait(timeout=2.0)
+        deadline = monotonic() + 2.0
+        while (
+            monotonic() < deadline
+            and not all(record.resolved for record in follower.goal_records.values())
+        ):
+            sleep(0.02)
+        assert all(record.resolved for record in follower.goal_records.values())
+        for node in (coordinator, guard, follower, mock_nav):
+            executor.remove_node(node)
+        executor.shutdown(timeout_sec=3.0)
+        spin_thread.join(timeout=3.0)
+        coordinator.destroy_node()
+        guard.destroy_node()
+        follower.destroy_node()
+        mock_nav.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        assert not spin_thread.is_alive()
+
+
+def test_thesis_launcher_process_shutdown_uses_follower_cleanup():
+    """SIGTERM must drain the real Follower through its existing cleanup path."""
+    model_path = Path(os.environ['CARE_PATROL_TEST_MODEL']).resolve()
+    waypoint_path = Path(__file__).parent / 'fixtures' / 'integration_waypoints.yaml'
+    with tempfile.TemporaryDirectory() as directory:
+        video_path = Path(directory) / 'launcher_blank.avi'
+        create_blank_video(video_path, frames=200)
+        process_test_domain = 220
+        rclpy.init(domain_id=process_test_domain)
+        mock_nav = MockNavigateToPose()
+        observer = IntegrationObserver()
+        executor = MultiThreadedExecutor(num_threads=6)
+        executor.add_node(mock_nav)
+        executor.add_node(observer)
+        spin_thread = threading.Thread(target=executor.spin, daemon=True)
+        spin_thread.start()
+        environment = os.environ.copy()
+        environment['ROS_DOMAIN_ID'] = str(process_test_domain)
+        environment['ROS_LOG_DIR'] = str(Path(directory) / 'ros_logs')
+        Path(environment['ROS_LOG_DIR']).mkdir()
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                '-m',
+                'care_patrol.thesis_launcher',
+                '--ros-args',
+                '-p', f'waypoint_file:={waypoint_path}',
+                '-p', 'navigation_mode:=to_pose',
+                '-p', 'base_frame:=care_patrol_test/base_footprint',
+                '-p', 'input_mode:=video',
+                '-p', f'video_path:={video_path}',
+                '-p', f'yolo_model:={model_path}',
+                '-p', 'processing_rate_hz:=10.0',
+                '-p', 'pause_service:=/koko_waypoint_follower/set_paused',
+                '-p', 'person_check_mode:=disabled',
+            ],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output = ''
+        try:
+            deadline = monotonic() + 20.0
+            while monotonic() < deadline and mock_nav.goals_received != 1:
+                if process.poll() is not None:
+                    output, _unused = process.communicate(timeout=1.0)
+                    pytest.fail(
+                        'launcher process exited before starting the Follower:\n'
+                        + output
+                    )
+                sleep(0.02)
+            assert mock_nav.goals_received == 1, output
+            process.send_signal(signal.SIGTERM)
+            output, _unused = process.communicate(timeout=8.0)
+            wait_until(
+                lambda: mock_nav.cancel_requests == 1,
+                3.0,
+                'launcher shutdown did not request Nav2 cancellation',
+            )
+            wait_until(
+                lambda: len(observer.stop_values) >= 2,
+                3.0,
+                'launcher shutdown did not publish stop hold and release',
+            )
+
+            assert process.returncode == 0, output
+            assert mock_nav.canceled_results == 1
+            assert any(value for _stamp, value in observer.stop_values)
+            assert observer.stop_values[-1][1] is False
+            assert observer.zero_twists
+        finally:
+            if process.poll() is None:
+                process.kill()
+                output, _unused = process.communicate(timeout=3.0)
+            mock_nav.close()
+            execution_finished = (
+                mock_nav.execution_finished.wait(timeout=2.0)
+                if mock_nav.goals_received
+                else True
+            )
+            executor.remove_node(observer)
+            executor.remove_node(mock_nav)
+            executor.shutdown(timeout_sec=3.0)
+            spin_thread.join(timeout=3.0)
+            observer.destroy_node()
+            mock_nav.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+            assert not spin_thread.is_alive(), output
+            assert execution_finished, output
 
 
 def test_yolo_pauses_real_waypoint_follower_once():
@@ -374,7 +672,6 @@ def test_yolo_pauses_real_waypoint_follower_once():
     finally:
         if guard is not None:
             executor.remove_node(guard)
-            guard.destroy_node()
         mock_nav.close()
         assert mock_nav.execution_finished.wait(timeout=2.0)
         if follower is not None:
@@ -387,15 +684,18 @@ def test_yolo_pauses_real_waypoint_follower_once():
             assert all(record.resolved for record in follower.goal_records.values())
         if follower is not None:
             executor.remove_node(follower)
-            follower.destroy_node()
         executor.remove_node(observer)
         executor.remove_node(mock_nav)
+        executor.shutdown(timeout_sec=3.0)
+        spin_thread.join(timeout=3.0)
+        if guard is not None:
+            guard.destroy_node()
+        if follower is not None:
+            follower.destroy_node()
         observer.destroy_node()
         mock_nav.destroy_node()
-        executor.shutdown(timeout_sec=3.0)
         if rclpy.ok():
             rclpy.shutdown()
-        spin_thread.join(timeout=3.0)
 
         assert not spin_thread.is_alive()
 
@@ -480,7 +780,6 @@ def test_cancel_rejection_never_reports_stop_confirmed():
     finally:
         if guard is not None:
             executor.remove_node(guard)
-            guard.destroy_node()
         mock_nav.close()
         assert mock_nav.execution_finished.wait(timeout=2.0)
         if follower is not None:
@@ -493,15 +792,18 @@ def test_cancel_rejection_never_reports_stop_confirmed():
             assert all(record.resolved for record in follower.goal_records.values())
         if follower is not None:
             executor.remove_node(follower)
-            follower.destroy_node()
         executor.remove_node(observer)
         executor.remove_node(mock_nav)
+        executor.shutdown(timeout_sec=3.0)
+        spin_thread.join(timeout=3.0)
+        if guard is not None:
+            guard.destroy_node()
+        if follower is not None:
+            follower.destroy_node()
         observer.destroy_node()
         mock_nav.destroy_node()
-        executor.shutdown(timeout_sec=3.0)
         if rclpy.ok():
             rclpy.shutdown()
-        spin_thread.join(timeout=3.0)
         assert not spin_thread.is_alive()
 
 
@@ -513,6 +815,8 @@ def test_yolo_blank_saved_video_sends_no_request():
         create_blank_video(video_path)
         rclpy.init()
         detector = MeasuredDetector(YoloPersonDetector(str(model_path), 0.5, 640))
+        service_name = '/care_patrol_test/service_must_not_be_called'
+        service = NoCallPauseService(service_name)
         guard = PersonStopGuard(
             detector=detector,
             parameter_overrides=[
@@ -522,12 +826,13 @@ def test_yolo_blank_saved_video_sends_no_request():
                 Parameter('processing_rate_hz', value=20.0),
                 Parameter(
                     'pause_service',
-                    value='/care_patrol_test/service_must_not_be_called',
+                    value=service_name,
                 ),
                 Parameter('service_wait_timeout_sec', value=0.5),
             ],
         )
         executor = SingleThreadedExecutor()
+        executor.add_node(service)
         executor.add_node(guard)
         try:
             deadline = monotonic() + 10.0
@@ -540,6 +845,7 @@ def test_yolo_blank_saved_video_sends_no_request():
             assert detector.calls == 20
             assert not any(item.detected for item in detector.observations)
             assert not guard._confirmation.request_dispatched
+            assert service.requests == []
             print(
                 'NO_PERSON_METRICS='
                 f'{{"frames_processed": {detector.calls}, '
@@ -548,7 +854,9 @@ def test_yolo_blank_saved_video_sends_no_request():
             )
         finally:
             executor.remove_node(guard)
+            executor.remove_node(service)
             guard.destroy_node()
+            service.destroy_node()
             executor.shutdown(timeout_sec=3.0)
             if rclpy.ok():
                 rclpy.shutdown()

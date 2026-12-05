@@ -1,7 +1,7 @@
 """Exercise the unmodified waypoint follower entry point under POSIX signals."""
 
-import os
 from itertools import count
+import os
 from pathlib import Path
 import signal
 import subprocess

@@ -8,18 +8,44 @@ person_stop_guard:
     camera_lock_path: /tmp/care_patrol_c920.lock
     camera_width: 640
     camera_height: 480
+    camera_fps: 30.0
     yolo_model: /absolute/path/to/yolo11n.pt
     confidence: 0.5
     yolo_image_size: 640
     required_consecutive_frames: 3
     processing_rate_hz: 5.0
+    # Provisional watchdogs; tune only with isolated device/CPU measurements.
+    monitoring_timeout_sec: 2.0
+    monitoring_startup_timeout_sec: 10.0
     pause_service: /koko_waypoint_follower/set_paused
     service_wait_timeout_sec: 5.0
     service_response_timeout_sec: 5.0
     stop_confirmation_timeout_sec: 10.0
+    # Existing Follower republishes /stop=true at 10 Hz while manually paused.
+    # Five missed publications invalidate the current stop-hold observation.
+    stop_observation_timeout_sec: 0.5
     stop_confirmation_topic: /stop
     odometry_topic: /odom/filtered
     require_odometry_confirmation: true
     stationary_samples: 3
     stationary_linear_threshold: 0.03
     stationary_angular_threshold: 0.05
+    max_odometry_age_sec: 1.0
+    # Physical operation requires ordered, non-zero Odometry header stamps.
+    allow_zero_odometry_stamp: false
+    readiness_topic: /care_patrol/person_stop_guard/ready
+    # Keep disabled until an explicit supervised test enables the temporary bypass.
+    person_check_mode: disabled
+    prompt_text: 'どうされたんですか？'
+    prompt_audio_path: ''
+    audio_player_command: /usr/bin/cvlc
+    playback_volume_percent: 100
+    playback_timeout_margin_sec: 3.0
+    recording_command: /usr/bin/arecord
+    recording_device: plughw:CARD=C920,DEV=0
+    recording_output_directory: ~/care_patrol_recordings
+    recording_duration_sec: 10.0
+    recording_timeout_margin_sec: 2.0
+    recording_sample_rate: 16000
+    recording_channels: 1
+    recording_minimum_data_bytes: 16000

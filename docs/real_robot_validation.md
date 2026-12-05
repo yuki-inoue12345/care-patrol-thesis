@@ -4,7 +4,10 @@
 
 この文書はREAD-ONLY確認と、将来承認を得た後に行う実機試験の手順書である。今回の作業では実機走行、実機service call、本番コード変更を実施していない。
 
-実機へ送信を伴うStage 3とStage 4は、監督者・操作者・非常停止担当者を配置し、各Stageの開始許可を得てから実施する。Stage 1とStage 2に合格するまでStage 3へ進まない。
+実機へ送信を伴うStage 3〜5は、監督者・操作者・非常停止担当者を配置し、各Stageの開始許可を得てから実施する。Stage 1、1B、2に合格するまでStage 3へ進まない。
+
+音声を伴うStage 1B/5では録音同意、保存先、保存期間を事前に決める。初回は居住者を
+対象にせず、研究者のテスト発話だけを録音する。
 
 ## 停止確認の安全条件
 
@@ -24,8 +27,15 @@
 - 連続サンプル数: 3
 - `/stop`またはOdometryを観測できない場合: `request_accepted_unconfirmed`
 - 停止確認timeout: 10秒。timeout後も再送・自動再開しない
+- `/stop`受信鮮度: 0.5秒。10 Hzで再送する既存Followerの5発連続未受信で失効
+- Odometry受信・header鮮度: 1.0秒
+- Odometry受信間隔またはheader時刻の間隔が1.0秒を超えた場合: 連続静止回数を0へ戻す
+- header timestampの重複・逆順: sampleとして数えず、受信鮮度も更新しない
+- zero header timestamp: 実機では不合格。mock互換parameterは使用しない
 
 `/stop=true` はtwist_muxの停止lock、Odometryは物理運動の観測である。service応答だけ、または片方のtopicだけでは合格にしない。
+`/stop=false`、移動、観測途絶時は静止蓄積を破棄する。声かけ・録音中に発生した場合は
+音声subprocessを終了して`safety_violation`とし、自動再開や速度指令は送らない。
 
 ## C920用Python環境
 
@@ -148,6 +158,15 @@ timeout 5 ros2 topic hz /odom/filtered
 
 型、名前、publisher/subscriber、QoS compatibility、Odometry更新を確認できなければ不合格。service callはまだ行わない。
 
+10月25日版Followerではmanual pause中の`_continue_manual_pause()`が0.1秒timerから
+`/stop=true`を繰り返しpublishする。実機の`ros2 topic hz /stop`でもこの周期を確認し、
+0.5秒鮮度条件が5発分以上であることを試験記録へ残す。異なる実装・周期なら設定値を推測で
+変更せず、sourceと実測の両方を根拠に再設計する。
+
+Odometry publisherについて、連続10件のheader stampが非zeroかつ単調増加することも記録する。
+重複、逆順、zeroが1件でもある場合は`allow_zero_odometry_stamp`を有効化せず、publisher側の契約と
+時刻sourceを調査してStage 3以降を中止する。
+
 ## 10月25日版Waypoint FollowerのREAD-ONLY確認
 
 参照基準ファイルのSHA256：
@@ -216,6 +235,23 @@ python -m care_patrol.person_stop_guard --ros-args \
 - ログのconfidenceが設定値以上で、3連続フレーム後に1回だけラッチする
 - `failed to open`、Camera V7競合、連続read failureがない
 - Robot側node/serviceがローカルDomainから見えない
+
+## Stage 1B: 停止状態でのspeaker・C920 microphone確認
+
+Robot、Nav2、Followerへ接続せず、車体を物理的に停止した状態で行う。まず
+`arecord -l`、`arecord -L`、`aplay -l`でdeviceを特定し、configの
+`recording_device`を実測値へ置き換える。C920 camera deviceとmicrophone deviceを
+同一文字列で扱わない。
+
+1. 同梱WAVを手動再生し、文言「どうされたんですか？」、ずんだもん音声、音量を確認する。
+2. 10秒録音を1回だけ行い、開始/完了logと新規filenameを確認する。
+3. WAVのdurationが9.5秒以上、data bytesが設定下限以上であることを確認する。
+4. 人がテスト発話し、別playerで再生して可聴性を確認する。
+5. C920 microphoneを外した否定試験で `recording_failed` となることを確認する。
+
+合格条件は、promptと録音が重ならず、同じeventで各1回、上書きなし、resource解放後に
+deviceを再openできることである。ハウリング、過大音量、無音、著しいclipがあればStage 5へ
+進まない。
 
 ## Stage 2: ROSサービス・Topic確認
 
@@ -289,7 +325,9 @@ ros2 service call /koko_waypoint_follower/set_paused \
 
 ## Stage 4: YOLO停止統合
 
-Stage 1〜3の全合格後のみ行う。Camera V7は停止し、C920はガードノードが単独所有する。監視端末と物理非常停止担当者を配置してから、開発PCで起動する。
+Stage 1〜3の全合格後のみ行う。Camera V7は停止し、C920はガードノードが単独所有する。監視端末と
+物理非常停止担当者を配置し、[卒研専用Launcher](thesis_launcher.md)から起動する。既存Follower
+executableを直接起動してからguardを後付けする構成は禁止する。
 
 ```bash
 cd /home/inoue-yuki/care_patrol_ws
@@ -302,18 +340,14 @@ export ROS_DOMAIN_ID=54  # 当日のRobot実測値
 export ROS_LOG_DIR=/home/inoue-yuki/care_patrol_ws/log/real_integration
 mkdir -p "$ROS_LOG_DIR"
 
-python -m care_patrol.person_stop_guard --ros-args \
-  --params-file src/care_patrol/config/person_stop_guard.yaml \
-  -p input_mode:=camera \
-  -p camera_device:=/dev/v4l/by-id/C920_DEVICE \
-  -p allow_direct_camera:=true \
-  -p yolo_model:=/absolute/path/to/yolo11n.pt \
-  -p confidence:=0.5 \
-  -p required_consecutive_frames:=3 \
-  -p pause_service:=/koko_waypoint_follower/set_paused \
-  -p stop_confirmation_topic:=/stop \
-  -p odometry_topic:=/odom/filtered
+python -m care_patrol.thesis_launcher --ros-args \
+  --params-file /absolute/path/to/thesis_launcher_real.yaml
 ```
+
+`thesis_launcher_real.yaml`には[Launcher手順](thesis_launcher.md)のように
+`koko_waypoint_follower`と`person_stop_guard`を別node名で記載し、上記camera、model、confidence、
+pause、`/stop`、`/odom/filtered`、`person_check_mode=disabled`を含める。実機当日にREAD-ONLY確認した
+Follower sourceとwaypoint fileを使用し、既存のFollower processを別途同時起動しない。
 
 合格条件：
 
@@ -326,6 +360,34 @@ python -m care_patrol.person_stop_guard --ros-args \
 - 人物をロボット正面の物理障害物として使わず、安全退避線の外から検出させる
 
 時間と距離の基準は初回安全試験用の暫定値であり、実測結果を発表資料へ明記する。
+
+## Stage 5: 停止・声かけ・録音の単一event
+
+Stage 1BとStage 4の全項目が合格した後だけ実施する。Stage 4と同じ低速、安全監督者、
+非常停止担当者を配置し、`person_check_mode:=confirmed_test`、Stage 1Bで確認した
+`recording_device`、`recording_duration_sec:=10.0`を指定する。
+
+`confirmed_test`は職員判定成功ではなく、確認対象者だけを使う今回限定のtest bypassである。
+実行logが次の順で各1回になることを確認する。
+
+```text
+state=stop_confirmed
+interaction_state=prompt_playing
+interaction_state=recording
+interaction_state=completed
+```
+
+合格条件：
+
+- stop確認前にspeakerとmicrophoneが開始しない
+- prompt processがstatus 0で完了した後だけ録音開始
+- 10秒WAVが一意名で保存され、duration/data bytes検証に合格
+- WAV header宣言量と実読込PCM bytesが一致し、途中切断`.wav.part`が正式fileへ昇格しない
+- 録音を人が聴取し、テスト発話が判別可能
+- completed後もmanual pause、`/stop=true`、静止Odometryを維持
+- `data=false`、追加Nav2 goal、2回目のprompt/recordingがない
+
+録音成功は人物の応答有無を示さない。無応答対応、発話解析、通知、自動再開は評価しない。
 
 ## 安全体制
 
