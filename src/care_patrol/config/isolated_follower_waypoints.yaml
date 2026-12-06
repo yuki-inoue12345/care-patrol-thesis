@@ -1,0 +1,5 @@
+# Only for the private mock Nav2 trial.
+waypoints:
+  - {number: 1, x: 4.0, y: 0.0, angle_radians: 0.0}
+  - {number: 2, x: 8.0, y: 0.0, angle_radians: 0.0}
+  - {number: 3, x: 12.0, y: 0.0, angle_radians: 0.0}

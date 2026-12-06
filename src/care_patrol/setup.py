@@ -26,6 +26,7 @@ setup(
     license='Apache-2.0',
     entry_points={
         'console_scripts': [
+            'care_patrol_follower = care_patrol.thesis_follower:main',
             'person_stop_guard = care_patrol.person_stop_guard:main',
             'thesis_launcher = care_patrol.thesis_launcher:main',
         ],

@@ -1,5 +1,7 @@
 # care-patrol-thesis
 
+卒研専用Followerの隔離試験手順は [thesis_follower_trial.md](docs/thesis_follower_trial.md) を参照。
+
 介護施設向け卒業研究として、既存Waypoint自律走行中にYOLOで人物を検出し、既存
 `/koko_waypoint_follower/set_paused`へ停止要求を1回送ります。停止保持と静止を
 確認した後、固定音声「どうされたんですか？」を1回再生し、再生完了後に返答音声を

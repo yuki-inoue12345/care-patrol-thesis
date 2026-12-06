@@ -13,15 +13,14 @@ from threading import Event, Lock, Thread
 from time import monotonic, process_time
 from uuid import uuid4
 
-import cv2
-import numpy as np
-
 from care_patrol.person_preview import atomic_bytes, draw_preview, write_jpeg
 from care_patrol.person_stop_guard import (
-    OpenCvFrameSource, YoloPersonDetector, camera_v7_processes,
+    camera_v7_processes, OpenCvFrameSource, YoloPersonDetector,
 )
-from care_patrol_single_view_trial import Latest, rate, stats
 from care_patrol_mock_cycle import FRAME_AGE, MockFollower, Phase, TrialControl
+from care_patrol_single_view_trial import Latest, rate, stats
+import cv2
+import numpy as np
 
 
 class Feed:
@@ -196,7 +195,7 @@ class EventJournal:
             self._error('event writer did not finish')
 
 
-def render(feed, status, now, last_seq, previous_capture=None):
+def render(feed, status, now, last_seq, previous_capture=None, *, label='MOCK'):
     """Draw boxes on their source image only and never roll the preview backward."""
     raw = feed.raw.get()
     result = feed.analyzed.get()
@@ -221,7 +220,7 @@ def render(feed, status, now, last_seq, previous_capture=None):
         'count': observation.count if observation else '-',
         'consecutive': consecutive, 'required': 3,
         'detected': observation.detected if observation else '-',
-        'state': 'MOCK | ' + phase.value,
+        'state': f'{label} | {phase.value}',
     }
     image = draw_preview(image, meta, observation.boxes if observation else ())
     text = 'CAMERA UNAVAILABLE / STALE'

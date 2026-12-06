@@ -1,5 +1,9 @@
 # CHECKPOINT
 
+## 2026-12-06 卒研専用Followerの隔離試験
+
+基準は c3c247c。Renya fb8b808 を流用する。v4の作業途中版は /tmp/care-patrol-v4-review/work に保全済み。構成・接続・再現は [隔離試験手順](docs/thesis_follower_trial.md) を参照。
+
 ## 2026-12-05 NUC隔離模擬試験の追跡
 
 - 基準は `faf1267`。一時的な停止観測欠落を同一mock内だけ再確認し、明示的な停止喪失はFAULTへ遷移する。
