@@ -149,7 +149,8 @@ def test_completion_declined(rig, condition):
         rig.observation = CLEAR
     rig.approve()
     rig.spin(0.5)
-    assert rig.control.phase is Phase.STOPPED
+    expected = Phase.FAULT if condition == 'ownership' else Phase.STOPPED
+    assert rig.control.phase is expected
     assert rig.mock.requests == [True]
     assert rig.control.event['completion_at'] is None
 
@@ -169,7 +170,7 @@ def test_monitor_loss_or_quit_clears_pending_completion(rig, condition):
     else:
         rig.feed.error = condition
     rig.approve()
-    rig.spin(until=lambda: rig.control.phase is Phase.FAULT)
+    rig.spin(seconds=3.0, until=lambda: rig.control.phase is Phase.FAULT)
     assert rig.mock.requests == [True]
     assert rig.mock.paused
 
@@ -194,7 +195,7 @@ def test_lost_stop_evidence_cannot_release(rig, condition):
         for timer in list(rig.mock.timers):
             timer.cancel()
         rig.mock.create_timer(0.05, publish)
-    rig.spin(until=lambda: rig.control.phase is Phase.FAULT)
+    rig.spin(seconds=3.0, until=lambda: rig.control.phase is Phase.FAULT)
     rig.approve()
     rig.spin(0.1)
     assert rig.mock.requests == [True]
@@ -568,7 +569,9 @@ def test_observation_age_is_measured_from_source_not_receipt(rig):
     control = rig.control
     now = monotonic()
     control.evidence_after_ns = 0
+    control.accepted_after_ns = 0
     control.stop_source_ns = 0
+    control.odom_source_ns = 0
     tracker = control.tracker
     tracker.last_stop_observed_at = now - 0.4
     tracker.last_odometry_observed_at = now - 0.2
@@ -615,7 +618,7 @@ def test_required_two_cycles_with_capture_inference_ros_and_journal_threads(
     sent_key = False
     first_resumed = False
 
-    def observed_render(feed, status, now, seq):
+    def observed_render(feed, status, now, seq, previous_capture=None):
         nonlocal stopped_at, arrivals, event_id, sent_key, first_resumed
         phase, _, _, current_id = status
         if phase is Phase.STOPPED and current_id != event_id:
@@ -627,7 +630,7 @@ def test_required_two_cycles_with_capture_inference_ros_and_journal_threads(
         elif phase in {Phase.RESUMED, Phase.MONITORING} and arrivals == 1:
             first_resumed = True
             scene[0] = person_frame
-        return actual_render(feed, status, now, seq)
+        return actual_render(feed, status, now, seq, previous_capture)
 
     def key(_):
         nonlocal sent_key
@@ -678,3 +681,228 @@ def test_zero_detections_only_passes_performance_mode(tmp_path, required):
     summary = json.loads((output / 'summary.json').read_text())
     assert summary['integration_passed'] is (False if required else None)
     assert summary['requests'] == []
+
+
+def _replace_mock_timer(rig, publish):
+    for timer in list(rig.mock.timers):
+        timer.cancel()
+    return rig.mock.create_timer(0.05, publish)
+
+
+@pytest.mark.parametrize('missing', ['stop', 'odom', 'executor'])
+def test_temporary_evidence_gap_reconfirms_and_consumes_old_approval(rig, missing):
+    import json
+    rig.stop()
+    rig.clear()
+    guard = rig.control
+    clear_before = guard.clear_after
+    if missing == 'executor':
+        # No executor work for longer than the stop TTL. Independent camera data is fresh.
+        Event().wait(0.55)
+    else:
+        def publish_partial():
+            if missing == 'odom':
+                rig.mock.stop.publish(Bool(data=True))
+            else:
+                odom = Odometry()
+                odom.header.stamp = rig.mock.get_clock().now().to_msg()
+                rig.mock.odom.publish(odom)
+
+        timer = _replace_mock_timer(rig, publish_partial)
+        rig.spin(until=lambda: guard.phase is Phase.RECONFIRMING)
+        timer.cancel()
+        rig.mock.create_timer(0.05, rig.mock._publish)
+    rig.approve()
+    rig.spin(until=lambda: guard.phase is Phase.STOPPED and guard.clear_after > clear_before)
+    assert guard.stops_confirmed == 1
+    rig.clear()
+    assert rig.mock.requests == [True]
+    rig.approve()
+    rig.spin(until=lambda: len(guard.completed) == 1)
+    assert rig.mock.requests == [True, False]
+    guard.journal.close()
+    snapshots = list(guard.journal.path.glob('diagnostic_*.json'))
+    assert len(snapshots) == 1
+    snapshot = json.loads(snapshots[0].read_text())
+    assert snapshot['kind'] == 'observation_gap'
+    assert snapshot['stop_period_sec'] == 0.05
+    assert 0 < len(snapshot['history']) <= 256
+    assert any(row['callback'] == 'observe_stop' and 'source_ns' in row
+               for row in snapshot['history'])
+    assert any(row['callback'] == 'observe_odom' and 'age_sec' in row
+               for row in snapshot['history'])
+    assert any(row['callback'] == 'step' and 'duration_sec' in row
+               for row in snapshot['history'])
+
+
+@pytest.mark.parametrize('adverse', ['false', 'motion', 'ownership'])
+def test_adverse_evidence_during_reconfirmation_faults(rig, adverse):
+    rig.stop()
+    control = rig.control
+    control.tracker.last_stop_observed_at = monotonic() - 0.55
+    control.step()
+    assert control.phase is Phase.RECONFIRMING
+    if adverse == 'false':
+        control.observe_stop(Bool(data=False), {'source_timestamp': time_ns()})
+    elif adverse == 'motion':
+        odom = Odometry()
+        odom.header.stamp = rig.mock.get_clock().now().to_msg()
+        odom.twist.twist.linear.x = 0.2
+        control.observe_odom(odom)
+    else:
+        rig.mock.owned_event = None
+        control.step()
+    assert control.phase is Phase.FAULT
+    assert rig.mock.requests == [True]
+    assert control.diagnostic_count == 2
+
+
+def test_reordered_stationary_sample_preserves_current_stop_evidence(rig):
+    rig.stop()
+    control = rig.control
+    odom = Odometry()
+    odom.header.stamp = rig.mock.get_clock().now().to_msg()
+    previous = control.tracker.last_odometry_observed_at
+    control.observe_stop(Bool(data=True), {'source_timestamp': time_ns()})
+    control.observe_odom(odom)
+    assert control.tracker.last_odometry_observed_at == previous
+    assert control.tracker.confirmed
+    assert control.trace[-1]['decision'] == 'discarded: odometry precedes latest stop'
+
+
+def test_queued_pre_reconfirmation_samples_cannot_restore_stop(rig):
+    rig.stop()
+    control = rig.control
+    control.tracker.last_stop_observed_at = monotonic() - 0.55
+    control.step()
+    assert control.phase is Phase.RECONFIRMING
+    stopping = control.evidence_after_ns - 10
+    control.observe_stop(Bool(data=True), {'source_timestamp': stopping})
+    odom = Odometry()
+    for offset in range(3):
+        odom.header.stamp.sec, odom.header.stamp.nanosec = divmod(stopping + 1 + offset, 10**9)
+        control.observe_odom(odom)
+    rig.approve()
+    control.step()
+    assert control.phase is Phase.RECONFIRMING
+    assert not control.tracker.confirmed
+    assert rig.mock.requests == [True]
+
+
+def test_preview_waits_for_fresh_analysis_to_catch_up_after_raw_fallback():
+    feed = Feed()
+    status = (Phase.STOPPED, 3, '', None)
+    feed.raw.put(FRAME)
+    old = feed.raw.get()
+    feed.raw.put(FRAME)
+    previous = feed.raw.get()
+    feed.analyzed.put((old, PERSON, monotonic(), 0.01))
+    feed.raw.put(FRAME)
+    newer = feed.raw.get()
+    seq, _, image, matched = render(feed, status, monotonic(), previous[0], previous[1])
+    assert seq == previous[0] and image is None and not matched
+    feed.analyzed.put((newer, PERSON, monotonic(), 0.01))
+    seq, _, image, matched = render(feed, status, monotonic(), previous[0], previous[1])
+    assert seq == newer[0] and matched
+    assert not (image[200, 50] == FRAME[200, 50]).all()
+    seq, _, image, matched = render(feed, status, monotonic() + 0.51, seq, newer[1])
+    assert not matched and image is not None
+
+
+def test_actual_yolo_and_window_restore_two_mock_cycles_under_executor_delay(
+    tmp_path, monkeypatch,
+):
+    import json
+    import os
+
+    model = os.environ.get('CARE_PATROL_LOAD_MODEL')
+    video = os.environ.get('CARE_PATROL_LOAD_VIDEO')
+    if not model or not video:
+        pytest.skip('local model, saved video and desktop required')
+
+    import cv2
+    import torch
+    from care_patrol.person_stop_guard import YoloPersonDetector
+
+    torch.set_num_threads(2)
+    torch.set_num_interop_threads(1)
+    cv2.setNumThreads(1)
+    detector = YoloPersonDetector(model, 0.5, 640)
+    capture = cv2.VideoCapture(video)
+    frames = []
+    try:
+        for _ in range(12):
+            ok, image = capture.read()
+            assert ok
+            frames.append(cv2.resize(image, (640, 480)))
+    finally:
+        capture.release()
+    showing_person = Event()
+    showing_person.set()
+
+    class SavedFrames:
+        index = 0
+        closed = False
+
+        def read(self):
+            self.index += 1
+            return True, frames[self.index % len(frames)] if showing_person.is_set() else FRAME
+
+        def close(self):
+            self.closed = True
+
+    source = SavedFrames()
+    original_init = TrialControl.__init__
+    control = None
+    injected = False
+
+    def with_delay(self, *args, **kwargs):
+        nonlocal control
+        original_init(self, *args, **kwargs)
+        control = self
+
+        def inject():
+            nonlocal injected
+            if not injected and self.phase is Phase.STOPPED and self.stops_confirmed == 1:
+                injected = True
+                Event().wait(0.62)
+
+        self.create_timer(0.04, inject)
+
+    monkeypatch.setattr(TrialControl, '__init__', with_delay)
+    native_wait = cv2.waitKey
+    confirmed_at = None
+    approved_at = None
+
+    def operator(delay):
+        nonlocal confirmed_at, approved_at
+        key = native_wait(delay)
+        if control.phase in {Phase.STOPPED, Phase.RECONFIRMING}:
+            showing_person.clear()
+        elif control.phase in {Phase.RESUMED, Phase.MONITORING} and control.completed:
+            showing_person.set()
+        if control.phase is Phase.STOPPED and control.clear_after != confirmed_at:
+            confirmed_at = control.clear_after
+        if (
+            confirmed_at is not None and approved_at != confirmed_at
+            and control.phase is Phase.STOPPED and control.absence >= 3
+            and monotonic() - confirmed_at > 0.8
+        ):
+            approved_at = confirmed_at
+            return ord('c')
+        return key
+
+    monkeypatch.setattr(cv2, 'waitKey', operator)
+    output = tmp_path / 'real-yolo-window'
+    assert run_trial(Options(35, False, True, 5, 2), lambda: source, detector, output,
+                     video_rate=30.0) == 0
+    summary = json.loads((output / 'summary.json').read_text())
+    assert injected and source.closed and summary['integration_passed']
+    assert summary['requests'] == [True, False, True, False]
+    diagnostics = list(output.glob('events/*/diagnostic_*.json'))
+    records = [json.loads(path.read_text()) for path in diagnostics]
+    assert any(record['kind'] == 'observation_gap' for record in records)
+    timers = [row['interval_sec'] for record in records for row in record['history']
+              if row['callback'] in {'_publish', 'step'} and row['interval_sec'] is not None]
+    assert max(timers) >= 0.5
+    print('EXECUTOR_STALL_TRACE', {'max_timer_gap_sec': max(timers), 'snapshots': len(records)})

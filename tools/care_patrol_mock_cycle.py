@@ -1,7 +1,9 @@
 """ROS state machine for the private, in-process live camera trial."""
 
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
+from functools import wraps
 import math
 from threading import Event
 from time import monotonic, time_ns
@@ -24,6 +26,31 @@ OBSERVATION_GAP = 0.6
 ABSENCE_SAMPLES = 3
 STOP_AGE = 0.5
 ODOM_AGE = 1.0
+STOP_PERIOD = 0.05
+CONTROL_PERIOD = 0.02
+TRACE_LIMIT = 256
+
+
+def traced(callback):
+    """Keep callback intervals and data in a bounded, executor-owned history."""
+    @wraps(callback)
+    def wrapped(self, *args, **kwargs):
+        started = monotonic()
+        previous = self.trace_starts.get(callback.__name__)
+        self.trace_starts[callback.__name__] = started
+        row = {
+            'callback': callback.__name__, 'started_monotonic_sec': started,
+            'receive_wall_ns': time_ns(),
+            'interval_sec': None if previous is None else started - previous,
+        }
+        self.trace.append(row)
+        outer, self.trace_row = self.trace_row, row
+        try:
+            return callback(self, *args, **kwargs)
+        finally:
+            row['duration_sec'] = monotonic() - started
+            self.trace_row = outer
+    return wrapped
 
 
 class Phase(str, Enum):
@@ -31,6 +58,7 @@ class Phase(str, Enum):
     PAUSE_SENT = 'stop requested'
     STOP_PENDING = 'stop accepted / unconfirmed'
     STOPPED = 'stop confirmed / awaiting completion'
+    RECONFIRMING = 'stop observations missing / reconfirming'
     RESUME_SENT = 'resume requested'
     RESUME_PENDING = 'resume accepted / unconfirmed'
     RESUMED = 'mock resume confirmed'
@@ -89,10 +117,13 @@ class MockFollower(Node):
         self.released_event = None
         self.permit = None
         self.requests = []
+        self.trace = deque(maxlen=TRACE_LIMIT)
+        self.trace_starts = {}
+        self.trace_row = None
         self.stop = self.create_publisher(Bool, self.endpoints.stop, 10)
         self.odom = self.create_publisher(Odometry, self.endpoints.odom, 10)
         self.create_service(SetBool, self.endpoints.pause, self._handle)
-        self.create_timer(0.05, self._publish)
+        self.create_timer(STOP_PERIOD, self._publish)
 
     def _handle(self, request, response):
         self.requests.append(bool(request.data))
@@ -122,10 +153,14 @@ class MockFollower(Node):
         response.message = 'mock state changed' if response.success else 'mock ownership mismatch'
         return response
 
+    @traced
     def _publish(self):
+        self.trace_row.update(paused=self.paused, event_id=self.owned_event,
+                              stop_publish_wall_ns=time_ns())
         self.stop.publish(Bool(data=self.paused))
         message = Odometry()
-        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(time_ns(), 10**9)
+        self.trace_row['odom_header_ns'] = _stamp_ns(message.header.stamp)
         message.twist.twist.linear.x = 0.0 if self.paused else 0.2
         self.odom.publish(message)
 
@@ -138,6 +173,18 @@ def _speed(vector):
     return math.hypot(vector.x, vector.y, vector.z)
 
 
+def _source_rejection(stamp, cutoff, previous, age, max_age):
+    if stamp <= cutoff:
+        return 'discarded: before service acceptance or missing timestamp'
+    if stamp <= previous:
+        return 'discarded: duplicate or out-of-order source timestamp'
+    if age < 0:
+        return 'discarded: source timestamp in future'
+    if age > max_age:
+        return 'discarded: source age expired'
+    return None
+
+
 class TrialControl(Node):
     """All state changes and mock service callbacks run on one ROS executor."""
 
@@ -148,6 +195,10 @@ class TrialControl(Node):
             raise TypeError('trial requires its own in-process MockFollower')
         super().__init__('trial_guard', context=mock.context, use_global_arguments=False)
         self.mock = mock
+        self.trace = mock.trace
+        self.trace_starts = {}
+        self.trace_row = None
+        self.diagnostic_count = 0
         self.feed = feed
         self.journal = journal
         self.enable_resume = enable_resume
@@ -170,7 +221,9 @@ class TrialControl(Node):
         self.future = None
         self.deadline = None
         self.evidence_after_ns = 0
+        self.accepted_after_ns = 0
         self.stop_source_ns = 0
+        self.odom_source_ns = 0
         self.release_at = None
         self.last_seq = 0
         self.last_result_seq = 0
@@ -192,7 +245,7 @@ class TrialControl(Node):
         self.create_subscription(
             Odometry, mock.endpoints.odom, self.observe_odom, qos_profile_sensor_data,
         )
-        self.create_timer(0.02, self.step)
+        self.create_timer(CONTROL_PERIOD, self.step)
 
     def _update(self, phase, note=''):
         self.phase = phase
@@ -210,6 +263,7 @@ class TrialControl(Node):
     def fault(self, reason):
         if self.phase is Phase.FAULT:
             return
+        self._diagnostic('fault', reason)
         self.mock.permit = None
         self.future = None
         self._reset_gate()
@@ -236,6 +290,57 @@ class TrialControl(Node):
         actual = self.resume_permit.outcome
         self.event['mock_resume_execution'] = actual.value
         self.event['resume_outcome'] = (outcome or actual).value
+
+    def _diagnostic(self, kind, reason):
+        now = self.clock()
+        last_stop, last_odom = (
+            self.tracker.last_stop_observed_at, self.tracker.last_odometry_observed_at,
+        )
+        self.diagnostic_count += 1
+        history = [dict(row) for row in self.trace]
+        if self.trace_row is not None and history:
+            history[-1]['elapsed_at_transition_sec'] = (
+                monotonic() - self.trace_row['started_monotonic_sec']
+            )
+        self.journal.diagnostic(self.diagnostic_count, {
+            'kind': kind, 'reason': reason, 'phase_before': self.phase.value,
+            'wall_ns': time_ns(), 'monotonic_sec': now, 'event_id': (
+                self.event['event_id'] if self.event else None
+            ),
+            'mock_paused': self.mock.paused, 'mock_owned_event': self.mock.owned_event,
+            'stationary_count': self.tracker.stationary_count,
+            'stop_hold_observed': self.tracker.stop_hold_observed,
+            'stop_age_sec': None if last_stop is None else now - last_stop,
+            'odom_age_sec': None if last_odom is None else now - last_odom,
+            'stop_source_ns': self.stop_source_ns, 'odom_source_ns': self.odom_source_ns,
+            'accepted_after_ns': self.accepted_after_ns,
+            'evidence_after_ns': self.evidence_after_ns,
+            'stop_period_sec': STOP_PERIOD, 'control_period_sec': CONTROL_PERIOD,
+            'stop_max_age_sec': STOP_AGE, 'odom_max_age_sec': ODOM_AGE,
+            'history': history,
+        })
+
+    def _mock_owns_stop(self):
+        return self.mock.paused and self.mock.owned_event == self.event['event_id']
+
+    def _check_hold(self, now):
+        if not self._mock_owns_stop():
+            self.fault('mock stop hold or ownership lost')
+        elif self.phase is Phase.STOPPED and not self.tracker.confirmed:
+            issue = self.tracker.safety_issue(now=now)
+            if issue not in {
+                None, 'stop hold observations stopped', 'odometry observations stopped',
+            }:
+                self.fault(issue)
+                return
+            reason = issue or 'stationary evidence count lost'
+            self._diagnostic('observation_gap', reason)
+            self.mock.permit = None
+            self.absence = 0
+            self.evidence_after_ns = time_ns()
+            self.tracker.mark_service_accepted()
+            self.deadline = now + self.confirmation_timeout
+            self._update(Phase.RECONFIRMING, reason)
 
     def _dispatch(self, pause, now, *, recovery=False):
         if not self.client.service_is_ready():
@@ -309,7 +414,9 @@ class TrialControl(Node):
             self.fault('service rejected: ' + (response.message if response else 'empty response'))
             return
         self.evidence_after_ns = time_ns()
+        self.accepted_after_ns = self.evidence_after_ns
         self.stop_source_ns = 0
+        self.odom_source_ns = 0
         self.deadline = now + self.confirmation_timeout
         if pause:
             self.tracker.mark_service_accepted()
@@ -327,46 +434,85 @@ class TrialControl(Node):
             self.release_at = None
             self._update(Phase.RESUME_PENDING)
 
+    @traced
     def observe_stop(self, message, info):
         # Bool has no header. DDS source time excludes queued samples from older phases.
         source = info['source_timestamp']
+        now = self.clock()
         age = (time_ns() - source) / 1e9
-        if source <= max(self.evidence_after_ns, self.stop_source_ns) or not 0 <= age <= STOP_AGE:
+        self.trace_row.update(source_ns=source, dds_received_ns=info.get('received_timestamp'),
+                              age_sec=age, active=message.data, phase=self.phase.value,
+                              stationary_count=self.tracker.stationary_count)
+        rejected = _source_rejection(
+            source, self.accepted_after_ns, self.stop_source_ns, age, STOP_AGE,
+        )
+        if rejected:
+            self.trace_row['decision'] = rejected
             return
         self.stop_source_ns = source
-        now = self.clock()
         observed = now - age
-        if self.phase in {Phase.STOP_PENDING, Phase.STOPPED, Phase.RECOVERY_PENDING}:
-            if self.phase is Phase.STOPPED and not self.tracker.confirmed:
-                self.fault('stop evidence expired before this stop sample')
+        if self.phase in {Phase.STOPPED, Phase.RECONFIRMING}:
+            if not message.data:
+                self.fault('observed stop=false during mock stop')
                 return
+            self._check_hold(now)
+            if self.phase is Phase.FAULT:
+                return
+        if source <= self.evidence_after_ns:
+            self.trace_row['decision'] = 'discarded: before reconfirmation'
+            return
+        if self.phase in {
+            Phase.STOP_PENDING, Phase.STOPPED, Phase.RECOVERY_PENDING, Phase.RECONFIRMING,
+        }:
             self.tracker.observe_stop_hold(message.data, observed_at=observed)
-            if self.phase is Phase.STOPPED and not message.data:
-                self.fault('stop hold released before authorized resume')
+            self.trace_row['decision'] = 'recorded stop evidence'
         elif self.phase is Phase.RESUME_PENDING:
             self.release_at = None if message.data else observed
 
+    @traced
     def observe_odom(self, message):
         stamp = _stamp_ns(message.header.stamp)
-        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        if (
-            stamp <= self.evidence_after_ns
-            or not 0 <= age <= ODOM_AGE
-        ):
-            return
         now = self.clock()
+        # Same-process mock writes this header from the system-clock epoch.
+        age = (time_ns() - stamp) / 1e9
+        self.trace_row.update(source_ns=stamp, age_sec=age, phase=self.phase.value,
+                              stationary_count=self.tracker.stationary_count)
+        rejected = _source_rejection(
+            stamp, self.accepted_after_ns, self.odom_source_ns, age, ODOM_AGE,
+        )
+        if rejected:
+            self.trace_row['decision'] = rejected
+            return
+        self.odom_source_ns = stamp
         linear = _speed(message.twist.twist.linear)
         angular = _speed(message.twist.twist.angular)
-        if self.phase in {Phase.STOP_PENDING, Phase.STOPPED, Phase.RECOVERY_PENDING}:
-            if self.phase is Phase.STOPPED and not self.tracker.confirmed:
-                self.fault('stop evidence expired before this odometry sample')
+        self.trace_row.update(linear=linear, angular=angular)
+        if self.phase in {Phase.STOPPED, Phase.RECONFIRMING}:
+            if not (
+                linear <= self.tracker.linear_threshold
+                and angular <= self.tracker.angular_threshold
+            ):
+                self.fault('observed moving or invalid odometry during mock stop')
                 return
-            accepted = self.tracker.observe_odometry(linear, angular, observed_at=now - age,
-                                                     source_timestamp_ns=stamp)
-            if accepted and self.phase is Phase.STOPPED:
-                issue = self.tracker.safety_issue(now=now)
-                if issue:
-                    self.fault(issue)
+            self._check_hold(now)
+            if self.phase is Phase.FAULT:
+                return
+        if stamp <= self.evidence_after_ns:
+            self.trace_row['decision'] = 'discarded: before reconfirmation'
+            return
+        if self.phase in {
+            Phase.STOP_PENDING, Phase.STOPPED, Phase.RECOVERY_PENDING, Phase.RECONFIRMING,
+        }:
+            last_stop = self.tracker.last_stop_observed_at
+            if last_stop is not None and now - age < last_stop:
+                # An older stationary sample arriving after a newer /stop does not
+                # refresh evidence or reset the count in the shared tracker.
+                self.trace_row['decision'] = 'discarded: odometry precedes latest stop'
+                return
+            self.tracker.observe_odometry(linear, angular, observed_at=now - age,
+                                          source_timestamp_ns=stamp)
+            self.trace_row['decision'] = 'recorded odometry evidence'
+            self.trace_row['stationary_count_after'] = self.tracker.stationary_count
         elif (
             self.phase is Phase.RESUME_PENDING and self.release_at is not None
             and now - self.release_at <= STOP_AGE and now < self.deadline
@@ -374,7 +520,7 @@ class TrialControl(Node):
             and self.mock.released_event == self.event['event_id']
             and not self.mock.paused and math.isfinite(linear) and linear > 0.03
         ):
-            self._check_input(now)
+            self._check_input()
             if self.phase is not Phase.RESUME_PENDING:
                 return
             self.event['resume_confirmed_at'] = now
@@ -471,7 +617,7 @@ class TrialControl(Node):
         ):
             self.fault('person reappeared while resume outcome was pending')
 
-    def _check_input(self, now):
+    def _check_input(self):
         if self.feed.stop.is_set() or self.shutdown_requested.is_set():
             self.fault('trial canceled')
             return
@@ -479,21 +625,38 @@ class TrialControl(Node):
             self.fault(self.feed.error)
             return
         raw = self.feed.raw.get()
+        latest = self.feed.analyzed.get()
+        # Sample the decision time after reading the worker mailboxes.
+        now = self.clock()
+        if self.trace_row is not None:
+            self.trace_row.update(
+                raw_age_sec=None if raw is None else now - raw[1],
+                inference_capture_age_sec=None if latest is None else now - latest[2][0][1],
+                inference_progress_age_sec=None if self.last_result_at is None
+                else now - self.last_result_at,
+            )
         if raw is None or self.last_result_at is None:
             if now - self.created >= self.startup_timeout:
                 self.fault('capture or inference startup timed out')
                 return
-        elif now - raw[1] > FRAME_AGE or now - self.last_result_at > 1.0:
-            self.fault('camera or YOLO progress timed out')
+        elif now - raw[1] > FRAME_AGE:
+            self.fault('camera frame age expired')
             return
-        latest = self.feed.analyzed.get()
         if latest is not None:
             if not 0 <= now - latest[2][0][1] <= FRAME_AGE:
                 self._observation_break('latest inference is stale')
-                return
-            self._observe(latest, now)
+            else:
+                self._observe(latest, now)
+        if (
+            self.phase not in RECOVERING and self.last_result_at is not None
+            and now - self.last_result_at > 1.0
+        ):
+            self.fault('fresh YOLO result progress timed out')
 
+    @traced
     def step(self):
+        self.trace_row.update(phase=self.phase.value,
+                              stationary_count=self.tracker.stationary_count)
         closing = self.shutdown_requested.is_set()
         if closing and self.phase not in RESUMING | RECOVERING:
             self.mock.permit = None
@@ -506,9 +669,13 @@ class TrialControl(Node):
         completion_id = None
         if completion is not None and completion[0] > self.completion_seq:
             self.completion_seq = completion[0]
-            completion_id = completion[2]
+            if self.clear_after is not None and completion[1] > self.clear_after:
+                completion_id = completion[2]
+        if self.phase in {Phase.STOPPED, Phase.RECONFIRMING}:
+            self._check_hold(now)
         if self.phase not in RECOVERING:
-            self._check_input(now)
+            if self.phase is not Phase.FAULT:
+                self._check_input()
         if self.phase in {Phase.PAUSE_SENT, Phase.RESUME_SENT, Phase.RECOVERY_SENT}:
             self._poll_response(now)
         elif self.phase in {Phase.STOP_PENDING, Phase.RECOVERY_PENDING}:
@@ -523,13 +690,16 @@ class TrialControl(Node):
                     self.stops_confirmed += 1
                     self.absence = 0
                     self._update(Phase.STOPPED)
-        elif self.phase is Phase.STOPPED:
-            issue = self.tracker.safety_issue(now=now)
-            if issue:
-                self.fault(issue)
-                return
-            if completion_id == self.event['event_id']:
-                self._try_resume(now)
+        elif self.phase is Phase.RECONFIRMING:
+            if now >= self.deadline:
+                self.fault('mock stop reconfirmation timed out: ' + self.note)
+            elif self.tracker.confirmed:
+                self.clear_after = now
+                self.absence = 0
+                self.event['stop_reconfirmed_at'] = now
+                self._update(Phase.STOPPED, 'stop reconfirmed; press C after fresh clear frames')
+        elif self.phase is Phase.STOPPED and completion_id == self.event['event_id']:
+            self._try_resume(now)
         elif self.phase is Phase.RESUME_PENDING and now >= self.deadline:
             self.fault('mock resume unconfirmed; no retry')
 

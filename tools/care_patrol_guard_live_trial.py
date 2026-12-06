@@ -135,11 +135,27 @@ class EventJournal:
     def update(self, event):
         return self._submit(event)
 
+    def diagnostic(self, number, snapshot):
+        try:
+            self.queue.put_nowait((None, (number, snapshot)))
+        except Full:
+            self._error('diagnostic dropped: journal backlog full')
+
     def _write(self):
         while not self.closing.is_set() or not self.queue.empty():
             try:
                 event, evidence = self.queue.get(timeout=0.05)
             except Empty:
+                continue
+            if event is None:
+                number, snapshot = evidence
+                try:
+                    atomic_bytes(self.path / f'diagnostic_{number:04d}.json',
+                                 json.dumps(snapshot, indent=2).encode())
+                except Exception as exc:
+                    self._error(f'diagnostic write failed: {exc}')
+                finally:
+                    self.queue.task_done()
                 continue
             event_id = event['event_id']
             folder = self.path / event_id
@@ -180,7 +196,7 @@ class EventJournal:
             self._error('event writer did not finish')
 
 
-def render(feed, status, now, last_seq):
+def render(feed, status, now, last_seq, previous_capture=None):
     """Draw boxes on their source image only and never roll the preview backward."""
     raw = feed.raw.get()
     result = feed.analyzed.get()
@@ -190,8 +206,13 @@ def render(feed, status, now, last_seq):
     observation = None
     if result is not None and fresh_input and phase is not Phase.FAULT:
         observed_packet, detected, _end, _duration = result[2]
-        if observed_packet[0] > last_seq and 0 <= now - observed_packet[1] <= FRAME_AGE:
-            packet, observation = observed_packet, detected
+        if 0 <= now - observed_packet[1] <= FRAME_AGE:
+            if observed_packet[0] >= last_seq:
+                packet, observation = observed_packet, detected
+            elif previous_capture is not None and now - previous_capture <= FRAME_AGE:
+                # A raw fallback got ahead of inference. Give inference time
+                # to catch up instead of advancing the raw cursor each tick.
+                return last_seq, previous_capture, None, False
     if packet is None:
         seq, captured, image = last_seq, None, np.zeros((480, 640, 3), np.uint8)
     else:
@@ -203,8 +224,10 @@ def render(feed, status, now, last_seq):
         'state': 'MOCK | ' + phase.value,
     }
     image = draw_preview(image, meta, observation.boxes if observation else ())
-    text = ('CAMERA UNAVAILABLE / STALE' if not fresh_input else
-            'LIVE | YOLO: matching frame' if observation else 'LIVE | no matching YOLO frame')
+    text = 'CAMERA UNAVAILABLE / STALE'
+    if captured is not None:
+        source = 'YOLO: matching frame' if observation is not None else 'RAW: no matching frame'
+        text = f'LIVE | {source} | image age {(now - captured) * 1000:.0f} ms'
     cv2.putText(image, text, (6, image.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX,
                 0.47, (0, 210, 255), 1, cv2.LINE_AA)
     cv2.putText(image, (note or 'C completion and safety check | Q / Esc quit')[:95],
@@ -309,6 +332,7 @@ def run_trial(options, open_source, detector, output, *, video_rate=None):
             worker.start()
             workers.append(worker)
         last_seq = 0
+        previous_capture = None
         last_c = float('-inf')
         due = monotonic()
         while monotonic() - start < options.seconds:
@@ -318,14 +342,18 @@ def run_trial(options, open_source, detector, output, *, video_rate=None):
             now = monotonic()
             if now >= due:
                 due = now + 1.0 / options.display_hz
-                seq, captured, image, matched = render(feed, control.display, now, last_seq)
-                if not options.headless:
-                    cv2.imshow(name, image)
-                if captured is not None and seq > last_seq:
-                    completed = monotonic()
-                    display.append((completed, (completed - captured) * 1e3, matched))
-                    last_seq = seq
-                drawn += 1
+                seq, captured, image, matched = render(
+                    feed, control.display, now, last_seq, previous_capture,
+                )
+                if image is not None:
+                    if not options.headless:
+                        cv2.imshow(name, image)
+                    if captured is not None and seq > last_seq:
+                        completed = monotonic()
+                        display.append((completed, (completed - captured) * 1e3, matched))
+                        last_seq = seq
+                    previous_capture = captured
+                    drawn += 1
             if options.headless:
                 feed.stop.wait(0.01)
             else:
@@ -411,6 +439,7 @@ def run_trial(options, open_source, detector, output, *, video_rate=None):
         'requests': requests,
         'saved_event_count': len(journal.saved),
         'state': control.phase.value if control is not None else None,
+        'diagnostic_count': control.diagnostic_count if control is not None else 0,
         'fault': fault, 'errors': errors,
     }
     atomic_bytes(output / 'summary.json', json.dumps(result, indent=2).encode())
