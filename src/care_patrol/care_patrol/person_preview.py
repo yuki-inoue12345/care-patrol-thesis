@@ -51,6 +51,8 @@ def draw_preview(frame, meta, boxes):
                 f'A:{box.area_ratio:.0%}' + (' EDGE' if box.clipped else ''))
         cv2.putText(image, text, (max(0, box.x1), max(38, box.y1 - 5)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+    if meta is None:
+        return image
     lines = [
         f"people={meta['count']}  "
         f"gate={meta['consecutive']}/{meta['required']}",

@@ -12,6 +12,7 @@ from care_patrol.person_stop_guard import DetectionObservation, YoloPersonDetect
 from care_patrol.thesis_follower import CarePatrolFollower
 from care_patrol.thesis_protocol import decode, encode, isolated_args
 from care_patrol_follower_camera import Camera
+from care_patrol_follower_display import FollowerDisplay, WINDOW_SIZE
 from care_patrol_guard_live_trial import EventJournal, Feed, render
 from care_patrol_mock_nav2 import MockNav2
 import cv2
@@ -288,6 +289,8 @@ def test_temporary_vision_outage_invalidates_completion(trial_factory):
     assert trial.status['phase'] == 'vision_wait' and trial.nav.locked
     trial.wait(lambda: trial.status['phase'] == 'held', observe=True)
     assert trial.status['absent'] == 0
+    assert trial.status['stops_confirmed'] == 1
+    assert trial.status['held_since'] == before['held_since']
     trial.absence()
     trial.c(window=before['window'])
     assert trial.status['phase'] == 'held'
@@ -347,7 +350,7 @@ def test_mock_latches_stop_if_follower_goes_silent(trial_factory):
         reason='real YOLO requires a local model, person image and display',
     )),
 ])
-def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo):
+def test_camera_feed_and_evidence_three_cycles(trial_factory, tmp_path, real_yolo):
     trial = trial_factory(loop=True)
     feed = Feed()
     journal = EventJournal(tmp_path)
@@ -360,7 +363,9 @@ def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo)
         model = Path(os.environ['CARE_FOLLOWER_YOLO'])
         detector = YoloPersonDetector(str(model), 0.5, 640)
         person = cv2.resize(cv2.imread(os.environ['CARE_FOLLOWER_PERSON_IMAGE']), (640, 480))
-        cv2.namedWindow(label)
+        overlay = FollowerDisplay()
+        cv2.namedWindow(label, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+        cv2.resizeWindow(label, *WINDOW_SIZE)
     else:
         person = np.full_like(blank, 200)
 
@@ -398,10 +403,10 @@ def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo)
                 draw_at = now + 0.2
                 state = SimpleNamespace(value=trial.status.get('phase', 'waiting'))
                 seq, captured, image, matching = render(
-                    feed, (state, 0, '', ''), now, seq, captured, label='ISOLATED',
+                    feed, (state, 0, '', ''), now, seq, captured, video_only=True,
                 )
                 if image is not None:
-                    cv2.imshow(label, image)
+                    cv2.imshow(label, overlay.draw(image, captured, camera, now))
                     displayed += 1
                     matched += matching
                 cv2.waitKey(1)
@@ -412,11 +417,15 @@ def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo)
         predict.start()
         drive(lambda: trial.status.get('phase') == 'running')
         evidence = []
-        for _ in range(2):
+        for i in range(3):
             frame_type = True
             drive(lambda: trial.status['phase'] == 'held')
             event = trial.status['event']
             assert trial.nav.locked
+            drive(lambda: camera.status.get('stops_confirmed') == i + 1)
+            assert camera.status['resumes_confirmed'] == i
+            assert not camera.summary('test')['trial_passed']
+            assert camera.complete() == 'person_visible'
             frame_type = False
             drive(lambda: camera.status.get('absent', 0) >= 3 and journal.evidence_saved(event))
             for _ in range(4):
@@ -426,9 +435,11 @@ def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo)
                     break
             drive(lambda: trial.status['phase'] == 'running' and camera.record is None)
             evidence.append(event)
-        assert len(set(evidence)) == 2
-        assert trial.nav.locks == [True, False, True, False]
-        assert trial.nav.goals == [(4.0,)] * 3
+        assert len(set(evidence)) == 3
+        assert trial.nav.locks == [True, False] * 3
+        assert trial.nav.goals == [(4.0,)] * 4
+        assert camera.summary('test')['trial_passed']
+        assert camera.status['stops_confirmed'] == camera.status['resumes_confirmed'] == 3
     finally:
         trial.executor.remove_node(camera)
         camera.destroy_node()
@@ -449,3 +460,86 @@ def test_camera_feed_and_evidence_two_cycles(trial_factory, tmp_path, real_yolo)
     if real_yolo:
         assert displayed > 0 and matched > 0
         print(f'GUI new renders={displayed} matched={matched}')
+
+
+@pytest.mark.parametrize('missed_result', [False, True])
+def test_completion_races_latest_mailbox(trial_factory, tmp_path, missed_result):
+    trial = trial_factory()
+    feed, journal = Feed(), EventJournal(tmp_path)
+    camera = Camera(trial.namespace, feed, journal)
+    trial.executor.add_node(camera)
+    blank = np.zeros((480, 640, 3), np.uint8)
+    started = monotonic()
+
+    def sample(present=False, send=True):
+        feed.raw.put(blank)
+        feed.analyzed.put((feed.raw.get(), DetectionObservation(present, count=int(present)),
+                           monotonic(), 0.01))
+        if send:
+            camera.step(started=started)
+            trial.tick(0.05)
+
+    try:
+        assert camera.complete() == 'status_wait'
+        trial.wait(lambda: bool(camera.generation))
+        for _ in range(4):
+            sample()
+        trial.wait(lambda: camera.status['phase'] == 'running')
+        for _ in range(3):
+            sample(present=True)
+        while camera.status['phase'] == 'stopping':
+            sample(present=True)
+            assert monotonic() - started < 4
+        assert camera.status['phase'] == 'held'
+        assert camera.status['stops_confirmed'] == 1
+        assert camera.complete() == 'person_visible'
+        for _ in range(5):
+            sample()
+        assert camera.status['absent'] >= 3
+        assert camera.feedback.startswith('受付不可')
+        assert camera.completion_blocker(feed.analyzed.get(), monotonic()) is None
+        if missed_result:
+            sample(present=True, send=False)
+        sample(send=False)
+        assert feed.analyzed.get()[0] > camera.last_seq
+        assert camera.complete() == 'sent'
+        assert camera.complete() == 'ack_wait'
+        trial.wait(lambda: camera.pending is None)
+        ack = camera.status['completion_ack']['result']
+        if missed_result:
+            assert ack == 'window_changed'
+            assert camera.feedback.startswith('Follower受付不可')
+            assert trial.nav.locks == [True]
+            assert camera.status['resumes_confirmed'] == 0
+        else:
+            assert ack == 'accepted'
+            trial.wait(lambda: camera.status['resumes_confirmed'] == 1)
+            assert trial.nav.locks == [True, False]
+        camera._send('operator_exit')
+        trial.wait(lambda: camera.status['operator_ended'])
+        assert camera.summary('operator_exit', True)['fault_reason'] is None
+    finally:
+        trial.executor.remove_node(camera)
+        camera.destroy_node()
+        journal.close()
+
+
+def test_overlay_redraws_status_with_frozen_video():
+    pytest.importorskip('PIL')
+    now = monotonic()
+    frame = np.full((480, 640, 3), 100, np.uint8)
+    camera = SimpleNamespace(
+        status={'phase': 'held', 'stops_confirmed': 3, 'resumes_confirmed': 2,
+                'held_since': now - 30, 'absent': 1, 'waypoint': 7},
+        failure='', feed=Feed(), feedback='',
+        completion_blocker=lambda latest, now: 'absence',
+    )
+    overlay = FollowerDisplay()
+    before = overlay.draw(frame, None, camera, now)
+    camera.status.update(absent=3, resumes_confirmed=3)
+    camera.feedback = 'Cキー受付済み'
+    after = overlay.draw(frame, None, camera, now + 1)
+    assert before.shape == after.shape == (480, 640, 3)
+    assert np.array_equal(before[:300], after[:300])
+    assert not np.array_equal(before[350:], after[350:])
+    assert np.all(frame == 100)

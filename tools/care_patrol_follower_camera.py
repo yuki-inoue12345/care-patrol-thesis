@@ -2,19 +2,25 @@
 
 import argparse
 from collections import deque
+import json
 import os
 from pathlib import Path
+import sys
 from threading import Thread
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
+from care_patrol.person_preview import atomic_bytes
 from care_patrol.person_stop_guard import OpenCvFrameSource, YoloPersonDetector
 from care_patrol.thesis_protocol import decode, encode, FRAME_AGE, fresh, require_isolated, SAMPLES
+from care_patrol_follower_display import describe, FollowerDisplay, TARGET_CYCLES, WINDOW_SIZE
 from care_patrol_guard_live_trial import EventJournal, Feed, render
 import cv2
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
 
@@ -34,6 +40,8 @@ class Camera(Node):
         self.candidates = deque(maxlen=4)
         self.record = None
         self.failure = ''
+        self.pending = None
+        self.feedback = ''
         self.input = self.create_publisher(String, 'person/input', 10)
         self.create_subscription(String, 'person/status', self._status, 10)
 
@@ -48,9 +56,18 @@ class Camera(Node):
         self.generation = generation
         self.status_at = monotonic()
         self.status = status
+        ack = status.get('completion_ack')
+        if self.pending and ack and ack['attempt'] == self.pending[0]:
+            result = ack['result']
+            self.pending = None
+            self.feedback = describe(result)
+            if result != 'accepted':
+                self.feedback = 'Follower受付不可  ' + self.feedback
+            self.get_logger().info(f'completion result: {result}')
         event = status['event']
+        phase = 'operator_ended' if status.get('operator_ended') else status['phase']
         if self.record is not None and self.record['event_id'] != event:
-            final_state = 'resume_accepted' if status['phase'] == 'running' else status['phase']
+            final_state = 'resume_accepted' if phase == 'running' else phase
             self.journal.update({**self.record, 'final_state': final_state})
             self.record = None
         if event and self.record is None:
@@ -60,15 +77,15 @@ class Camera(Node):
                 return
             _, image, observation, capture = candidate
             self.record = {
-                'event_id': event, 'final_state': status['phase'],
+                'event_id': event, 'final_state': phase,
                 'follower_generation': self.generation, 'waypoint_index': status['index'],
                 'detection_capture_monotonic': capture, 'detected': True,
                 'count': observation.count, 'consecutive': SAMPLES, 'required': SAMPLES,
             }
             if not self.journal.start(self.record, image, observation.boxes):
                 self.fail('could not enqueue evidence')
-        elif self.record is not None and self.record['final_state'] != status['phase']:
-            self.record['final_state'] = status['phase']
+        elif self.record is not None and self.record['final_state'] != phase:
+            self.record['final_state'] = phase
             self.journal.update(self.record)
 
     def _send(self, kind, **fields):
@@ -84,6 +101,9 @@ class Camera(Node):
 
     def step(self, *, started):
         now = monotonic()
+        if self.pending and now >= self.pending[1]:
+            self.pending = None
+            self.feedback = describe('ack_timeout')
         raw = self.feed.raw.get()
         if self.feed.error or self.journal.errors:
             self.fail(self.feed.error or f'evidence writer failed: {self.journal.errors[-1]}')
@@ -94,8 +114,10 @@ class Camera(Node):
         if self.failure or self.generation is None:
             return
         result = self.feed.analyzed.get()
-        if result is None or result[0] == self.last_seq:
-            return
+        if result is not None and result[0] > self.last_seq:
+            self._publish_observation(result, now)
+
+    def _publish_observation(self, result, now):
         seq, _, (packet, observation, _, _) = result
         self.last_seq = seq
         _, capture, image = packet
@@ -105,22 +127,76 @@ class Camera(Node):
             self.candidates.append((event, image, observation, capture))
         self._send('observation', event=event, sequence=seq, present=detected, capture=capture)
 
-    def complete(self):
-        """Forward C once for the exact window and observation shown by Follower."""
-        event = self.status.get('event')
-        latest = self.feed.analyzed.get()
+    def completion_blocker(self, latest, now):
+        status = self.status
+        if self.failure or status.get('phase') == 'fault':
+            return 'fault'
+        if not fresh(status.get('sent'), FRAME_AGE, now):
+            return 'status_wait'
+        if self.pending:
+            return 'ack_wait'
+        if status['phase'] != 'held':
+            return status['phase']
+        if not status['event'] or not status['window']:
+            return 'no_event'
+        if status.get('manual_hold'):
+            return 'manual_hold'
         if (
-            self.failure or not event or self.status.get('phase') != 'held'
-            or self.status.get('absent', 0) < SAMPLES or latest is None
-            or latest[0] != self.last_seq or latest[2][1].detected or latest[2][1].count
-            or not fresh(latest[2][0][1], FRAME_AGE)
-            or not self.journal.evidence_saved(event)
+            latest is None or latest[0] < self.last_seq
+            or not fresh(latest[2][0][1], FRAME_AGE, now)
         ):
-            return
+            return 'stale_inference'
+        if latest[2][1].detected or latest[2][1].count:
+            return 'person_visible'
+        if status.get('absent', 0) < SAMPLES:
+            return 'absence'
+        if not self.journal.evidence_saved(status['event']):
+            return 'saving'
+        return status.get('completion_blocker')
+
+    def complete(self):
+        """Submit C against one snapshot and display the eventual Follower result."""
+        now = monotonic()
+        latest = self.feed.analyzed.get()
+        reason = self.completion_blocker(latest, now)
+        if reason:
+            self.feedback = '受付不可  ' + describe(reason)
+            self.get_logger().info(f'completion not sent: {reason}')
+            return reason
+        # The same thread sends the new observation before completion on the
+        # reliable topic. Follower still validates freshness and sequence.
+        if latest[0] > self.last_seq:
+            self._publish_observation(latest, now)
+        attempt = uuid4().hex
+        self.pending = (attempt, now + 1.0)
         self._send(
-            'complete', event=event, window=self.status['window'],
-            sequence=self.last_seq,
+            'complete', event=self.status['event'], window=self.status['window'],
+            sequence=latest[0], attempt=attempt,
         )
+        self.feedback = describe('ack_wait')
+        return 'sent'
+
+    def end_by_operator(self):
+        self._send('operator_exit')
+        until = monotonic() + FRAME_AGE
+        while rclpy.ok() and not self.status.get('operator_ended') and monotonic() < until:
+            rclpy.spin_once(self, timeout_sec=0.02)
+        return bool(self.status.get('operator_ended'))
+
+    def summary(self, reason, acknowledged=False):
+        stops = self.status.get('stops_confirmed', 0)
+        resumes = self.status.get('resumes_confirmed', 0)
+        return {
+            'end_reason': reason, 'operator_exit_acknowledged': acknowledged,
+            'target_cycles': TARGET_CYCLES,
+            'stops_confirmed': stops, 'resumes_confirmed': resumes,
+            'trial_passed': stops >= TARGET_CYCLES and resumes >= TARGET_CYCLES,
+            'last_phase': self.status.get('phase', 'waiting'),
+            'fault_reason': self.failure or (
+                self.status.get('reason') if self.status.get('phase') == 'fault'
+                and not self.status.get('operator_ended') else None
+            ),
+        }
 
 
 def main():
@@ -132,6 +208,9 @@ def main():
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--headless', action='store_true')
+    parser.add_argument(
+        '--font', type=Path, help='Japanese TrueType/OpenType font for the preview',
+    )
     args = parser.parse_args()
     require_isolated(args.namespace)
     if not args.model.is_file() or (args.video and not args.video.is_file()):
@@ -154,6 +233,11 @@ def main():
             camera_height=480, camera_fps=30.0,
         )
 
+    try:
+        overlay = None if args.headless else FollowerDisplay(args.font)
+    except OSError as exc:
+        parser.error(str(exc))
+
     feed, journal = Feed(), EventJournal(args.output)
     camera = None
     workers = []
@@ -161,8 +245,13 @@ def main():
     started = next_draw = monotonic()
     seq, captured = 0, None
     label = 'Care Patrol | isolated Nav2 trial'
+    video = None
+    end_reason = 'ros_shutdown'
+    exit_acknowledged = False
+    report = {}
+    preview_logged = False
     try:
-        rclpy.init(args=[])
+        rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.SIGTERM)
         camera = Camera(args.namespace, feed, journal)
         workers = [
             Thread(target=feed.capture, args=(open_source, 30.0 if args.video else None),
@@ -171,51 +260,81 @@ def main():
         ]
         for worker in workers:
             worker.start()
-        if not args.headless:
-            cv2.namedWindow(label, cv2.WINDOW_NORMAL)
+        if overlay is not None:
+            cv2.namedWindow(label, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+            cv2.resizeWindow(label, *WINDOW_SIZE)
         while rclpy.ok():
             rclpy.spin_once(camera, timeout_sec=0.02)
-            camera.step(started=started)
+            if not failed:
+                camera.step(started=started)
+                if camera.failure or camera.status.get('phase') == 'fault':
+                    failed = True
+                    feed.stop.set()
+                    camera.get_logger().error(camera.failure or camera.status['reason'])
+                    if overlay is None:
+                        end_reason = 'fault'
+                        break
             now = monotonic()
-            if camera.failure or camera.status.get('phase') == 'fault':
-                failed = True
-                camera.get_logger().error(camera.failure or camera.status['reason'])
-                break
-            if not args.headless and now >= next_draw:
+            if overlay is not None and now >= next_draw:
                 next_draw = now + 0.2
                 status = camera.status
                 display = (SimpleNamespace(value=status.get('phase', 'waiting')),
-                           status.get('absent', 0), status.get('reason', ''), status.get('event'))
-                new_seq, new_capture, image, _ = render(
-                    feed, display, now, seq, captured, label='ISOLATED',
+                           status.get('absent', 0), '', status.get('event'))
+                seq, captured, image, _ = render(
+                    feed, display, now, seq, captured, video_only=True,
                 )
                 if image is not None:
-                    if new_seq != seq or new_capture is None and captured is not None:
-                        cv2.imshow(label, image)
-                    seq, captured = new_seq, new_capture
+                    video = image
+                cv2.imshow(label, overlay.draw(video, captured, camera, now))
                 key = cv2.waitKey(1) & 0xff
+                if not preview_logged:
+                    try:
+                        _, _, width, height = cv2.getWindowImageRect(label)
+                        camera.get_logger().info(f'initial preview viewport: {width}x{height}')
+                    except cv2.error:
+                        camera.get_logger().debug('preview viewport size unavailable')
+                    preview_logged = True
                 if key in (ord('c'), ord('C')):
                     camera.complete()
-                elif key in (ord('q'), ord('Q'), 27) or cv2.getWindowProperty(
-                    label, cv2.WND_PROP_VISIBLE,
-                ) < 1:
+                try:
+                    closed = cv2.getWindowProperty(label, cv2.WND_PROP_VISIBLE) < 1
+                except cv2.error:
+                    closed = True
+                if key in (ord('q'), ord('Q'), 27) or closed:
+                    end_reason = 'fault' if failed else 'operator_exit'
                     break
     except KeyboardInterrupt:
-        pass
+        end_reason = 'fault' if failed else 'operator_exit'
+    except ExternalShutdownException:
+        end_reason = 'ros_shutdown'
     finally:
-        if camera is not None:
-            if rclpy.ok():
-                camera.fail('camera or supervisor UI exited')
-            camera.destroy_node()
-        rclpy.try_shutdown()
-        feed.stop.set()
-        for worker in workers:
-            if worker.ident is not None:
-                worker.join(timeout=2)
-                failed |= worker.is_alive()
-        journal.close()
-        if not args.headless:
-            cv2.destroyAllWindows()
+        try:
+            if camera is not None:
+                try:
+                    if end_reason == 'operator_exit' and rclpy.ok():
+                        exit_acknowledged = camera.end_by_operator()
+                    report = camera.summary(end_reason, exit_acknowledged)
+                finally:
+                    camera.destroy_node()
+        finally:
+            rclpy.try_shutdown()
+            feed.stop.set()
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(timeout=2)
+                    failed |= worker.is_alive()
+            journal.close()
+            if overlay is not None:
+                cv2.destroyAllWindows()
+        if report:
+            report['cleanup_failed'] = bool(journal.errors or any(w.is_alive() for w in workers))
+            summary = json.dumps(report, ensure_ascii=False, indent=2)
+            print(summary, flush=True)
+            try:
+                atomic_bytes(journal.path / 'trial_summary.json', (summary + '\n').encode())
+            except OSError as exc:
+                print(f'試験集計を保存できませんでした: {exc}', file=sys.stderr, flush=True)
+                failed = True
     return 2 if failed or journal.errors else 0
 
 

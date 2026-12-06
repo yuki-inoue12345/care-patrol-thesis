@@ -61,6 +61,10 @@ class CarePatrolFollower(renya.WaypointFollower):
         self.wait_deadline = None
         self.manual_hold = False
         self.reason = ''
+        self.stops_confirmed = self.resumes_confirmed = 0
+        self.held_since = None
+        self.completion_ack = None
+        self.operator_ended = False
         self._status = self.create_publisher(String, 'person/status', 10)
         self.create_subscription(String, 'person/input', self._on_camera, 10)
         self.create_subscription(Bool, 'stop', self._on_stop, 10)
@@ -74,6 +78,12 @@ class CarePatrolFollower(renya.WaypointFollower):
     def _state(self, phase, reason=''):
         if phase != self.phase or reason != self.reason:
             self.get_logger().info(f'{self.phase} -> {phase}: {reason}')
+        if self.phase == 'stopping' and phase == 'held':
+            self.stops_confirmed += 1
+            self.held_since = monotonic()
+        elif self.phase == 'resuming' and phase == 'running':
+            self.resumes_confirmed += 1
+            self.held_since = None
         self.phase, self.reason = phase, reason
         self._report()
 
@@ -81,8 +91,12 @@ class CarePatrolFollower(renya.WaypointFollower):
         self._status.publish(encode(
             generation=self.generation, event=self.event, phase=self.phase,
             window=self.window, sequence=self.last_seq, absent=self.absent,
-            index=self.index + 1, manual_hold=self.manual_hold, reason=self.reason,
-            sent=monotonic(),
+            index=self.index + 1, waypoint=self.waypoints[self.index].number,
+            manual_hold=self.manual_hold, reason=self.reason,
+            completion_blocker=self._release_blocker() if self.phase == 'held' else None,
+            sent=monotonic(), stops_confirmed=self.stops_confirmed,
+            resumes_confirmed=self.resumes_confirmed, held_since=self.held_since,
+            completion_ack=self.completion_ack, operator_ended=self.operator_ended,
         ))
 
     def _owns_stop(self):
@@ -234,6 +248,10 @@ class CarePatrolFollower(renya.WaypointFollower):
         if kind == 'fault':
             if self.camera == camera:
                 self._fault('camera stopped: ' + str(data.get('reason', ''))[:160])
+        elif kind == 'operator_exit':
+            if self.camera == camera:
+                self.operator_ended = True
+                self._fault('operator ended the camera trial')
         elif kind == 'complete':
             self._complete(data)
         elif kind == 'observation':
@@ -304,21 +322,41 @@ class CarePatrolFollower(renya.WaypointFollower):
             self._fault('fresh inference progress lost outside confirmed person hold')
 
     def _release_ready(self):
-        return (
-            self.tracker.confirmed and not self.manual_hold and self._owns_stop()
-            and self.latest_present is False and self.absent >= SAMPLES
-            and fresh(self.last_capture, FRAME_AGE)
-        )
+        return self._release_blocker() is None
+
+    def _release_blocker(self):
+        if not self.tracker.confirmed:
+            return 'stop_unconfirmed'
+        if self.manual_hold:
+            return 'manual_hold'
+        if not self._owns_stop():
+            return 'stop_owner'
+        if self.latest_present is not False or self.absent < SAMPLES:
+            return 'absence'
+        if not fresh(self.last_capture, FRAME_AGE):
+            return 'stale_inference'
+        return None
 
     def _complete(self, data):
-        if (
-            self.phase != 'held' or data.get('camera') != self.camera
-            or data.get('event') != self.event or data.get('window') != self.window
-            or not self.event or not self.window or data.get('sequence') != self.last_seq
-            or not self._release_ready()
+        if self.phase != 'held':
+            reason = 'not_held'
+        elif (
+            data.get('camera') != self.camera or not self.event or data.get('event') != self.event
         ):
-            return
-        self._request_resume()
+            reason = 'event_changed'
+        elif not self.window or data.get('window') != self.window:
+            reason = 'window_changed'
+        elif data.get('sequence') != self.last_seq:
+            reason = 'sequence_changed'
+        else:
+            reason = self._release_blocker()
+        if reason is None:
+            self._request_resume()
+            reason = 'accepted' if self.phase == 'resuming' else 'dispatch_failed'
+        attempt = data.get('attempt')
+        if token(attempt):
+            self.completion_ack = {'attempt': attempt, 'result': reason}
+            self._report()
 
     def _request_resume(self):
         self.window = ''
@@ -423,8 +461,18 @@ class CarePatrolFollower(renya.WaypointFollower):
         drained = (
             all(r.resolved for r in self.goal_records.values()) and not self.cleanup_io_failed
         )
+        trigger = self.shutdown_request.reason
+        if self.operator_ended:
+            trigger = 'operator_exit'
+        elif self.phase == 'fault':
+            trigger = 'fault: ' + self.reason
+        message = f'trial shutdown: trigger={trigger}'
         if drained:
-            self.get_logger().info('owned goals drained; private stop lock retained')
+            self.get_logger().info(
+                message + '; all owned goals drained; private stop lock retained',
+            )
+        else:
+            self.get_logger().error(message + '; goal drain or cleanup I/O unconfirmed; no unlock')
         return drained
 
 
@@ -454,7 +502,7 @@ def main():
         node = CarePatrolFollower(args.namespace, shutdown_request=request)
         while rclpy.ok() and not node._is_shutting_down():
             rclpy.spin_once(node, timeout_sec=renya.SHUTDOWN_SPIN_SEC)
-        faulted = node.phase == 'fault'
+        faulted = node.phase == 'fault' and not node.operator_ended
     finally:
         try:
             if node is not None:

@@ -75,3 +75,16 @@ python3 tools/care_patrol_follower_camera.py --namespace "$TRIAL_NS" \
 5. Camera故障、通信途絶、手動停止、操作終了は通常系と別に記録する。Camera終了後はFollowerの停止保持を確認してから、Follower、最後に模擬Nav2を停止する。停止解除は模擬Nav2の専用トピックに限る。
 
 共通 `/stop` はRenyaのBLEゲートウェイや移動ツールからも発行される。現在のPython受信メタデータとROSグラフでは、実車で同時発行元がある場合に解除権限を証明できない。模擬Nav2のheartbeat監視はFollower停止時の**模擬**ラッチとGoal中止を検証するためのもの。実車の独立監視、ドライバの停止挙動、物理非常停止、停止距離は別途確認が必要。
+
+## 操作用プレビュー
+
+Cameraの初期映像表示領域は1280×960。タイトルバーなどの外枠はOSが付加する。取得画像は640×480、推論目標5Hz、表示更新は最大5fps。日本語表示はPillowとNoto Sans CJKなどの日本語フォントを使用する。標準のフォントが見つからない環境では `--font /path/to/font.ttc` を渡す。ヘッドレス時はフォントファイル不要。
+
+- 初回起動時はカメラ、推論と模擬Nav2を待つ。画面の検出人数が「—」の場合は新鮮な推論結果がなく、0人とは区別する。
+- 停止確認後の人物不在回数は0/3〜3/3で表示する。「Cキーで再開可能」が出たらCを押す。停止経過は最初の停止確認からの時間で、認識回復中も継続する。
+- Cの表示は送信、Followerの受付または拒否、Goal受理後の巡回再開を区別する。受付不可の場合、停止未確認、人物が映っている、手動停止中、証拠保存待ち、観測の更新などの理由が表示される。受付結果が不明な場合に自動再送は行わない。
+- 停止確認・再開の回数はFollowerの状態遷移が更新する。Cを連打しても回数は増えない。各3回で画面に試験成功を表示する。
+- Q、Esc、ウィンドウの閉じる操作またはCamera端末のCtrl+Cで試験を終了する。各試験ディレクトリの `trial_summary.json` と標準出力で停止・再開回数、目標到達、操作終了の受付有無、異常理由を確認する。
+- Cameraの終了通知を現行Followerが受け取った場合は `trigger=operator_exit` と記録する。その後Followerを停止し、最後に模擬Nav2を停止する。上流Renyaの `Shutdown unconfirmed` は、保持中に解除を発行しない場合も出る。専用Followerの `all owned goals drained; private stop lock retained` と未解消Goal・I/O異常の行を併せて確認する。
+
+状態通知にはFollower世代に対応した `stops_confirmed`、`resumes_confirmed`、`held_since`、`waypoint`、`completion_blocker` を加えた。完了通知に任意の試行ID `attempt` を付けると、状態通知の `completion_ack` に同じIDと結果が返る。既存の停止確定、新鮮な不在3観測、イベント、完了窓、正確な推論番号、Goal受理の判定を維持する。

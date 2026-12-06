@@ -195,7 +195,7 @@ class EventJournal:
             self._error('event writer did not finish')
 
 
-def render(feed, status, now, last_seq, previous_capture=None, *, label='MOCK'):
+def render(feed, status, now, last_seq, previous_capture=None, *, label='MOCK', video_only=False):
     """Draw boxes on their source image only and never roll the preview backward."""
     raw = feed.raw.get()
     result = feed.analyzed.get()
@@ -222,7 +222,10 @@ def render(feed, status, now, last_seq, previous_capture=None, *, label='MOCK'):
         'detected': observation.detected if observation else '-',
         'state': f'{label} | {phase.value}',
     }
-    image = draw_preview(image, meta, observation.boxes if observation else ())
+    image = draw_preview(image, None if video_only else meta,
+                         observation.boxes if observation else ())
+    if video_only:
+        return seq, captured, image, observation is not None
     text = 'CAMERA UNAVAILABLE / STALE'
     if captured is not None:
         source = 'YOLO: matching frame' if observation is not None else 'RAW: no matching frame'
