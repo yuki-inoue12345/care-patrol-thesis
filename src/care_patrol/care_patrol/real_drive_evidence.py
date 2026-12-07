@@ -22,12 +22,17 @@ def parse_drive_status(level, pairs):
         return {'valid': False, 'reason': 'missing or invalid diagnostic fields'}
     if not all(isfinite(v) for v in values.values()):
         return {'valid': False, 'reason': 'nonfinite diagnostic fields'}
+    try:
+        stop_age = float(data.get('stop_request_age_sec', 'nan'))
+    except (ValueError, TypeError, OverflowError):
+        stop_age = float('nan')
     valid = (level in (0, 1) and data.get('serial_open') == 'true'
              and data.get('encoder_initialized') == 'true'
              and data.get('measured_velocity_valid') == 'true'
              and 0 <= values['encoder_age_sec'] <= .3)
     return {'valid': valid, 'reason': '' if valid else 'encoder/serial evidence unavailable',
             **values, 'last_stop_request': data.get('last_stop_request', 'unknown'),
+            'stop_request_age_sec': stop_age if isfinite(stop_age) and stop_age >= 0 else None,
             'diagnostic_level': level,
             # 0.5 RPM is a provisional observation threshold, not a safety limit.
             'near_zero_wheel_sample': valid and max(abs(values['measured_right_rpm']),

@@ -28,8 +28,7 @@ from .thesis_protocol import (
 )
 
 
-# The container has no ROS Jazzy. Enable this only in a separate reviewed
-# deployment change after the actual ROS acceptance and physical trial review.
+# Enable only after a separate review of the actual ROS graph and physical stop.
 SUPERVISED_RELEASE_REVIEWED = False
 
 RENYA_SHA256 = '259989ea5765f88379dbe3780549ebcfdc1be5d9329704601cf58fad6f0466a8'
@@ -279,13 +278,20 @@ class CarePatrolFollower(renya.WaypointFollower):
         if not self.supervised:
             return True
         sample = self.drive_sample
-        return bool(not self.external_stop and not self._foreign_goal()
-                    and sample and sample['valid']
-                    and fresh(sample['receipt'], STOP_AGE)
-                    and (not stationary or (sample['near_zero_wheel_sample']
-                                             and sample['zero_driver_command_sample']))
-                    and (not stopped or (sample['stamp'] > self.stop_cutoff
-                                          and sample['last_stop_request'] == 'true')))
+        if (self.external_stop or self._foreign_goal() or not sample or not sample['valid']
+                or not fresh(sample['receipt'], STOP_AGE)
+                or (stationary and not (sample['near_zero_wheel_sample']
+                                        and sample['zero_driver_command_sample']))):
+            return False
+        if not stopped:
+            return True
+        # A fresh DiagnosticArray can still describe a previous stop/encoder sample.
+        # Compare both measurements against the start of this interruption, rather
+        # than requiring a new encoder sample for each repeated /stop=true.
+        stop_age = sample['stop_request_age_sec']
+        since_cutoff = (sample['stamp'] - self.stop_cutoff) / 1e9
+        return (sample['last_stop_request'] == 'true' and stop_age is not None
+                and since_cutoff > max(stop_age, sample['encoder_age_sec']))
 
     def _publish_stop(self, value):
         if value:
@@ -569,7 +575,7 @@ class CarePatrolFollower(renya.WaypointFollower):
                     and camera == self.camera and data.get('event') == self.event
                     and type(data.get('session')) is int
                     and data['session'] == self.person_search_session_id
-                    and self.person_search_waiting):
+                    and self.person_search_waiting and not self._check_person_search_timeout()):
                 super()._person_search_ack_callback(Bool(data=True))
         elif kind == 'complete':
             self._complete(data)
@@ -686,7 +692,7 @@ class CarePatrolFollower(renya.WaypointFollower):
         return None
 
     def _complete(self, data):
-        if self.phase != 'held':
+        if self.phase != 'held' or self._check_person_search_timeout():
             reason = 'not_held'
         elif (
             data.get('camera') != self.camera or not self.event or data.get('event') != self.event

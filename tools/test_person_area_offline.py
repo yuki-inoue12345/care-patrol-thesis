@@ -107,8 +107,12 @@ def world():
         'split_nearby_endpoint','split_ambiguous_section','hokuyo_disabled_at','hokuyo_switch_indices'}))
     protocol=load_parts(PKG/'thesis_protocol.py','audit_protocol',dict(env,hypot=math.hypot),lambda n: isinstance(n,(ast.Assign,ast.FunctionDef)))
     tracker=load_parts(PKG/'person_stop_guard.py','audit_tracker',env,lambda n: named(n,{'StopConfirmationTracker'}))
+    drive_evidence = load_parts(PKG / 'real_drive_evidence.py', 'audit_drive_evidence',
+                                dict(env, isfinite=math.isfinite),
+                                lambda n: named(n, {'parse_drive_status'}))
     env.update({k:v for k,v in vars(protocol).items() if not k.startswith('__')})
-    env.update(renya=parent,StopConfirmationTracker=tracker.StopConfirmationTracker)
+    env.update(renya=parent, StopConfirmationTracker=tracker.StopConfirmationTracker,
+               parse_drive_status=drive_evidence.parse_drive_status)
     adapter=load_parts(PKG/'thesis_follower.py','audit_adapter',env,lambda n: isinstance(n,ast.ClassDef) or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='SUPERVISED_RELEASE_REVIEWED' for t in n.targets)))
     return NS(clock=clock,parent=parent,protocol=protocol,adapter=adapter,tracker=tracker)
 
@@ -207,6 +211,58 @@ def test_completion_rejected(world,case):
     if case=='tf': r.healthy=False
     if case=='moving': r.sample(.2)
     r.completion(**kw); assert r.f.phase in ('held','fault'); assert r.releases()==0; assert len(r.f.action_client.sent)==1
+
+
+@pytest.mark.parametrize('kind', ['arrival_ack', 'complete'])
+def test_camera_callback_cannot_outrun_native_area_timeout(world, kind):
+    run = Run(world)
+    handle = run.f.action_client.accept()
+    run.start()
+    run.hold(handle)
+    follower = run.f
+
+    # Deliver a fresh message after the active session's deadline, before the timer.
+    if kind == 'arrival_ack':
+        follower.person_search_started_at = Time(
+            run.c.ns() - round((follower.person_search_ack_timeout_sec + .01) * 1e9))
+        run.ack()
+        expected = 'person_search_ack_timeout'
+    else:
+        run.prepare()
+        follower.person_search_ack_received_at = Time(
+            run.c.ns() - round((follower.person_search_timeout_sec + .01) * 1e9))
+        run.completion()
+        expected = 'person_search_timeout'
+
+    assert follower.phase == 'fault' and follower.reason == expected
+    assert len(follower.action_client.sent) == 1 and run.releases() == 0
+    assert follower.stop_publisher.messages[-1].data is True
+
+
+@pytest.mark.parametrize(('stop_age', 'encoder_age', 'hold_current'), [
+    ('0.05', '0.04', True),
+    ('0.25', '0.04', False),
+    ('0.05', '0.25', False),
+    ('unknown', '0.04', False),
+    ('nan', '0.04', False),
+    ('-0.02', '0.04', False),
+])
+def test_drive_evidence_is_from_current_interruption(world, stop_age, encoder_age, hold_current):
+    run = Run(world)
+    follower = run.f
+    follower.supervised = True  # exercise the decision only, without a ROS graph
+    follower.stop_cutoff = run.c.ns()
+    run.advance(.20)
+    fields = dict.fromkeys(('measured_right_rpm', 'measured_left_rpm', 'command_linear_x_mps',
+                            'command_angular_z_radps', 'command_right_rpm', 'command_left_rpm'), '0')
+    fields.update(serial_open='true', encoder_initialized='true', measured_velocity_valid='true',
+                  last_stop_request='true', stop_request_age_sec=stop_age, encoder_age_sec=encoder_age)
+    status = NS(name='roboteq/drive', level=b'\x00',
+                values=[NS(key=key, value=value) for key, value in fields.items()])
+    follower._on_drive(NS(header=NS(stamp=run.c.now().to_msg()), status=[status]))
+
+    assert follower._drive_ready(stationary=True)
+    assert follower._drive_ready(stationary=True, stopped=True) is hold_current
 
 @pytest.mark.parametrize('case',['cancel_rejected','no_terminal','no_odom','resume_rejected','resume_person','resume_timeout','unscoped_native_done','changed_index'])
 def test_fault_retains_lock(world,case):
