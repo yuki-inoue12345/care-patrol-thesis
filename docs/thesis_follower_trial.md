@@ -88,3 +88,5 @@ Cameraの初期映像表示領域は1280×960。タイトルバーなどの外�
 - Cameraの終了通知を現行Followerが受け取った場合は `trigger=operator_exit` と記録する。その後Followerを停止し、最後に模擬Nav2を停止する。上流Renyaの `Shutdown unconfirmed` は、保持中に解除を発行しない場合も出る。専用Followerの `all owned goals drained; private stop lock retained` と未解消Goal・I/O異常の行を併せて確認する。
 
 状態通知にはFollower世代に対応した `stops_confirmed`、`resumes_confirmed`、`held_since`、`waypoint`、`completion_blocker` を加えた。完了通知に任意の試行ID `attempt` を付けると、状態通知の `completion_ack` に同じIDと結果が返る。既存の停止確定、新鮮な不在3観測、イベント、完了窓、正確な推論番号、Goal受理の判定を維持する。
+
+> 2026-12-06追記: 現在の候補設計は [person_area_adapter_review.md](person_area_adapter_review.md) を参照。この文書は旧pauseベースの隔離試験の記録。

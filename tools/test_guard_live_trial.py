@@ -70,7 +70,7 @@ def rig(tmp_path):
     assert os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') == 'LOCALHOST'
     assert not os.environ.get('ROS_STATIC_PEERS')
     context = Context()
-    rclpy.init(args=[], context=context, domain_id=171)
+    rclpy.init(args=[], context=context, domain_id=173)
     feed = Feed()
     journal = EventJournal(tmp_path)
     mock = MockFollower(context)
@@ -649,7 +649,7 @@ def test_required_two_cycles_with_capture_inference_ros_and_journal_threads(
     monkeypatch.setattr('care_patrol_guard_live_trial.cv2.waitKey', key)
     output = tmp_path / 'two-cycles'
     assert run_trial(Options(10, False, True, 5, 2), lambda: source, detector, output,
-                     video_rate=30.0) == int(quit_after_first)
+                     domain=173, video_rate=30.0) == int(quit_after_first)
     summary = json.loads((output / 'summary.json').read_text())
     expected = 1 if quit_after_first else 2
     assert source.closed and summary['integration_passed'] is not quit_after_first
@@ -677,7 +677,7 @@ def test_zero_detections_only_passes_performance_mode(tmp_path, required):
     detector = SimpleNamespace(detect=lambda _: CLEAR)
     output = tmp_path / 'no-detections'
     assert run_trial(Options(0.5, True, True, 5, required), lambda: source, detector, output,
-                     video_rate=30.0) == bool(required)
+                     domain=173, video_rate=30.0) == bool(required)
     summary = json.loads((output / 'summary.json').read_text())
     assert summary['integration_passed'] is (False if required else None)
     assert summary['requests'] == []
@@ -895,7 +895,7 @@ def test_actual_yolo_and_window_restore_two_mock_cycles_under_executor_delay(
     monkeypatch.setattr(cv2, 'waitKey', operator)
     output = tmp_path / 'real-yolo-window'
     assert run_trial(Options(35, False, True, 5, 2), lambda: source, detector, output,
-                     video_rate=30.0) == 0
+                     domain=173, video_rate=30.0) == 0
     summary = json.loads((output / 'summary.json').read_text())
     assert injected and source.closed and summary['integration_passed']
     assert summary['requests'] == [True, False, True, False]

@@ -13,7 +13,9 @@ from uuid import uuid4
 
 from care_patrol.person_preview import atomic_bytes
 from care_patrol.person_stop_guard import OpenCvFrameSource, YoloPersonDetector
-from care_patrol.thesis_protocol import decode, encode, FRAME_AGE, fresh, require_isolated, SAMPLES
+from care_patrol.thesis_protocol import (
+    decode, encode, FRAME_AGE, fresh, require_isolated, require_supervised, SAMPLES,
+)
 from care_patrol_follower_display import describe, FollowerDisplay, TARGET_CYCLES, WINDOW_SIZE
 from care_patrol_guard_live_trial import EventJournal, Feed, render
 import cv2
@@ -27,8 +29,16 @@ from std_msgs.msg import String
 class Camera(Node):
     """Publish bounded vision observations and scoped supervisor completion."""
 
-    def __init__(self, namespace, feed, journal):
-        require_isolated(namespace)
+    def __init__(self, namespace, feed, journal, *, supervised=False):
+        self.supervised = supervised
+        self.real_audit = False
+        if supervised:
+            require_supervised(namespace)
+            from care_patrol.thesis_follower import SUPERVISED_RELEASE_REVIEWED
+            if not SUPERVISED_RELEASE_REVIEWED:
+                raise RuntimeError('real deployment review not completed; no hardware node created')
+        else:
+            require_isolated(namespace)
         super().__init__('patrol_camera', namespace=namespace, use_global_arguments=False)
         self.feed = feed
         self.journal = journal
@@ -48,7 +58,8 @@ class Camera(Node):
     def _status(self, message):
         status = decode(message)
         generation = status.get('generation')
-        if not generation or not fresh(status.get('sent'), FRAME_AGE):
+        if (not generation or not fresh(status.get('sent'), FRAME_AGE)
+                or status.get('trial_mode') != ('supervised' if self.supervised else 'mock')):
             return
         if self.generation is not None and self.generation != generation:
             self.failure = 'Follower restarted; restart the isolated trial'
@@ -65,11 +76,16 @@ class Camera(Node):
                 self.feedback = 'Follower受付不可  ' + self.feedback
             self.get_logger().info(f'completion result: {result}')
         event = status['event']
+        timing = status.get('timing', {})
         phase = 'operator_ended' if status.get('operator_ended') else status['phase']
-        if self.record is not None and self.record['event_id'] != event:
-            final_state = 'resume_accepted' if phase == 'running' else phase
-            self.journal.update({**self.record, 'final_state': final_state})
-            self.record = None
+        if self.record is not None:
+            next_state = 'resume_accepted' if phase == 'running' else phase
+            updated = {**self.record, 'final_state': next_state}
+            if timing.get('event_id') == self.record['event_id']:
+                updated['timing'] = timing
+            if updated != self.record:
+                self.journal.update(updated)
+            self.record = updated if self.record['event_id'] == event else None
         if event and self.record is None:
             candidate = next((item for item in self.candidates if item[0] == event), None)
             if candidate is None:
@@ -82,14 +98,13 @@ class Camera(Node):
                 'detection_capture_monotonic': capture, 'detected': True,
                 'count': observation.count, 'consecutive': SAMPLES, 'required': SAMPLES,
             }
+            if timing.get('event_id') == event:
+                self.record['timing'] = timing
             if not self.journal.start(self.record, image, observation.boxes):
                 self.fail('could not enqueue evidence')
-        elif self.record is not None and self.record['final_state'] != phase:
-            self.record['final_state'] = phase
-            self.journal.update(self.record)
 
     def _send(self, kind, **fields):
-        if self.generation:
+        if self.input is not None and self.generation:
             self.input.publish(encode(
                 kind=kind, generation=self.generation, camera=self.camera,
                 sent=monotonic(), **fields,
@@ -113,6 +128,14 @@ class Camera(Node):
             self.fail('camera frame progress timed out')
         if self.failure or self.generation is None:
             return
+        # Native person_area ACK is scoped to this exact new session. Wait
+        # until the matching event evidence is written, then repeat harmlessly
+        # until Follower confirms receipt. No legacy Camera A/B Bool traffic.
+        status = self.status
+        if (status.get('phase') in ('held', 'vision_wait') and status.get('event')
+                and not status.get('area_ack') and type(status.get('area_session')) is int
+                and self.journal.evidence_saved(status['event'])):
+            self._send('arrival_ack', event=status['event'], session=status['area_session'])
         result = self.feed.analyzed.get()
         if result is not None and result[0] > self.last_seq:
             self._publish_observation(result, now)
@@ -128,6 +151,8 @@ class Camera(Node):
         self._send('observation', event=event, sequence=seq, present=detected, capture=capture)
 
     def completion_blocker(self, latest, now):
+        if self.real_audit:
+            return 'independent_stop_unverified'
         status = self.status
         if self.failure or status.get('phase') == 'fault':
             return 'fault'
@@ -171,12 +196,14 @@ class Camera(Node):
         self.pending = (attempt, now + 1.0)
         self._send(
             'complete', event=self.status['event'], window=self.status['window'],
-            sequence=latest[0], attempt=attempt,
+            sequence=latest[0], session=self.status['area_session'], attempt=attempt,
         )
         self.feedback = describe('ack_wait')
         return 'sent'
 
     def end_by_operator(self):
+        if self.real_audit:
+            return False
         self._send('operator_exit')
         until = monotonic() + FRAME_AGE
         while rclpy.ok() and not self.status.get('operator_ended') and monotonic() < until:
@@ -187,6 +214,7 @@ class Camera(Node):
         stops = self.status.get('stops_confirmed', 0)
         resumes = self.status.get('resumes_confirmed', 0)
         return {
+            'trial_mode': 'supervised' if self.supervised else 'mock',
             'end_reason': reason, 'operator_exit_acknowledged': acknowledged,
             'target_cycles': TARGET_CYCLES,
             'stops_confirmed': stops, 'resumes_confirmed': resumes,
@@ -211,8 +239,18 @@ def main():
     parser.add_argument(
         '--font', type=Path, help='Japanese TrueType/OpenType font for the preview',
     )
+    parser.add_argument('--trial', choices=('mock', 'supervised'), default='mock')
     args = parser.parse_args()
-    require_isolated(args.namespace)
+    supervised = args.trial == 'supervised'
+    if supervised:
+        require_supervised(args.namespace)
+        from care_patrol.thesis_follower import SUPERVISED_RELEASE_REVIEWED
+        if not SUPERVISED_RELEASE_REVIEWED:
+            parser.error('real deployment review not completed')
+        if args.video or args.headless:
+            parser.error('supervised trial requires live camera and local GUI')
+    else:
+        require_isolated(args.namespace)
     if not args.model.is_file() or (args.video and not args.video.is_file()):
         parser.error('provide local model and video files')
     if args.output.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
@@ -244,7 +282,7 @@ def main():
     failed = False
     started = next_draw = monotonic()
     seq, captured = 0, None
-    label = 'Care Patrol | isolated Nav2 trial'
+    label = 'Care Patrol | supervised' if supervised else 'Care Patrol | isolated Nav2 trial'
     video = None
     end_reason = 'ros_shutdown'
     exit_acknowledged = False
@@ -252,7 +290,7 @@ def main():
     preview_logged = False
     try:
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.SIGTERM)
-        camera = Camera(args.namespace, feed, journal)
+        camera = Camera(args.namespace, feed, journal, supervised=supervised)
         workers = [
             Thread(target=feed.capture, args=(open_source, 30.0 if args.video else None),
                    daemon=True),

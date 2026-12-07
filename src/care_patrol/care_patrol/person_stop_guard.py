@@ -139,6 +139,7 @@ class StopConfirmationTracker:
         self.last_odometry_observed_at: Optional[float] = None
         self.last_odometry_stationary = False
         self.last_odometry_source_stamp_ns: Optional[int] = None
+        self._stop_history: list[float] = []
 
     def _reset_observations(self) -> None:
         self.stop_hold_observed = False
@@ -147,6 +148,7 @@ class StopConfirmationTracker:
         self.last_odometry_observed_at = None
         self.last_odometry_stationary = False
         self.last_odometry_source_stamp_ns = None
+        self._stop_history.clear()
 
     def mark_request_dispatched(self) -> None:
         self.request_dispatched = True
@@ -175,6 +177,10 @@ class StopConfirmationTracker:
             self.stationary_count = 0
             self.last_odometry_observed_at = None
             self.last_odometry_stationary = False
+            self._stop_history.clear()
+        if active:
+            self._stop_history.append(now)
+            self._stop_history = self._stop_history[-128:]
         self.stop_hold_observed = bool(active)
         self.last_stop_observed_at = now
 
@@ -185,6 +191,7 @@ class StopConfirmationTracker:
         *,
         observed_at: Optional[float] = None,
         source_timestamp_ns: Optional[int] = None,
+        stop_checked_at: Optional[float] = None,
     ) -> bool:
         if not self.service_accepted:
             return False
@@ -231,9 +238,20 @@ class StopConfirmationTracker:
         self.last_odometry_stationary = stationary
         if source_stamp is not None:
             self.last_odometry_source_stamp_ns = source_stamp
+        stop_fresh = self._stop_is_fresh(now)
+        if stop_checked_at is not None:
+            # Independent DDS streams may arrive out of source-time order.
+            # Require both a preceding true stop sample in this hold
+            # epoch and a still-fresh stop observation at receipt.
+            stop_fresh = (
+                0.0 <= stop_checked_at - now <= self.odometry_observation_timeout_sec
+                and self._stop_is_fresh(stop_checked_at)
+                and any(0.0 <= now - t <= self.stop_observation_timeout_sec
+                        for t in self._stop_history)
+            )
         self.stationary_count = (
             self.stationary_count + 1
-            if stationary and self._stop_is_fresh(now)
+            if stationary and stop_fresh
             else 0
         )
         return True

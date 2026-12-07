@@ -17,6 +17,7 @@ FONT_PATHS = (
 )
 PHASES = {
     'waiting': '起動準備中：カメラ・推論・模擬Nav2を確認',
+    'preflight': '実車の接続を確認中',
     'running': '巡回中：人物を監視',
     'stopping': '停止確認中：Goalの終了と静止を確認',
     'held': '停止確認済み',
@@ -25,6 +26,7 @@ PHASES = {
     'fault': '異常：巡回再開を禁止',
 }
 MESSAGES = {
+    'independent_stop_unverified': '独立した停止経路が未確認です',
     'waiting': '巡回の起動準備中',
     'running': '巡回中。対応中の停止イベントがありません',
     'stopping': '停止確認がまだ完了していません',
@@ -42,6 +44,7 @@ MESSAGES = {
     'event_changed': '受付時に人物対応イベントが変わりました',
     'window_changed': '不在観測または停止条件が変わりました。再確認してください',
     'sequence_changed': '推論結果の照合ができませんでした。再確認してください',
+    'arrival_ack_pending': '人物対応セッションの受付を確認中',
     'stop_unconfirmed': '停止保持または静止Odometryを確認できません',
     'stop_owner': '停止ロックの発行元を確認できません',
     'dispatch_failed': '新しいGoalを送信できませんでした',
@@ -94,9 +97,16 @@ class FollowerDisplay:
         blocker = camera.completion_blocker(latest, now)
         can_resume = 'Cキーで再開可能' if not blocker else '再開不可  ' + describe(blocker)
         fault = camera.failure or (status.get('reason') if state == 'fault' else '')
-        heading = PHASES.get(state, PHASES['waiting'])
+        if getattr(camera, 'real_audit', False):
+            heading = '実車接続監査・走行無効  |  ' + PHASES.get(state, 'データ受信待ち')
+        elif getattr(camera, 'supervised', False):
+            heading = '監督下実車試験  |  ' + PHASES.get(state, PHASES['waiting'])
+        else:
+            heading = '隔離模擬試験  |  ' + PHASES.get(state, PHASES['waiting'])
         achieved = stops >= TARGET_CYCLES and resumes >= TARGET_CYCLES
         banner = '試験成功：停止・再開 各3回を確認' if achieved else '目標：停止・再開 各3回'
+        if getattr(camera, 'real_audit', False):
+            banner = '確認のみ。Goal・速度・停止解除は送信しません'
         video_age = '映像なし' if captured is None else f'映像 {max(0, now - captured)*1000:.0f} ms'
         lines = [
             f'検出 {people} 人   不在 {absent}/{SAMPLES}   現在のWaypoint {waypoint}',

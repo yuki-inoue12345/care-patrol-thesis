@@ -275,7 +275,7 @@ def completed_evidence(journal, event_ids):
     return True
 
 
-def run_trial(options, open_source, detector, output, *, video_rate=None):
+def run_trial(options, open_source, detector, output, *, video_rate=None, domain=171):
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -284,11 +284,12 @@ def run_trial(options, open_source, detector, output, *, video_rate=None):
     # Caller must use the explicit localhost experiment domain. CLI ROS overrides
     # are disabled for all nodes. Never accept a service/topic name from CLI/YAML.
     if (
-        os.environ.get('ROS_DOMAIN_ID') != '171'
+        domain not in (171, 173) or os.environ.get('ROS_DOMAIN_ID') != str(domain)
         or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
         or os.environ.get('ROS_STATIC_PEERS')
+        or os.environ.get('ROS_DISCOVERY_SERVER')
     ):
-        raise RuntimeError('requires trial domain 171, LOCALHOST discovery and no static peers')
+        raise RuntimeError(f'requires trial domain {domain}, LOCALHOST discovery and no peers')
     if options.require_cycles < 0 or (options.require_cycles and not options.enable_mock_resume):
         raise ValueError('required cycles must be positive and require explicit mock resume')
     output = Path(output)
@@ -314,7 +315,7 @@ def run_trial(options, open_source, detector, output, *, video_rate=None):
 
     window_open = False
     try:
-        rclpy.init(args=[], context=context, domain_id=171,
+        rclpy.init(args=[], context=context, domain_id=domain,
                    signal_handler_options=SignalHandlerOptions.NO)
         mock = MockFollower(context)
         control = TrialControl(mock, feed, journal, enable_resume=options.enable_mock_resume)
