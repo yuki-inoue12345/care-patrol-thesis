@@ -1,7 +1,7 @@
 """Local ROS message and endpoint definitions for isolated patrol trials."""
 
 import json
-from math import hypot
+from math import hypot, isfinite
 import os
 import re
 from time import monotonic
@@ -34,7 +34,29 @@ def require_isolated(namespace):
         raise ValueError('use a private trial namespace, domain 100–232 and LOCALHOST discovery')
 
 
-def isolated_args(namespace, waypoints, mode, loop, navigation_only=False):
+def waypoint_options(mode, *, start_index=None, switch_distance=None, base_frame=None):
+    """Translate optional launcher choices; omit unset values to preserve parent defaults."""
+    if mode not in ('to_pose', 'through_poses'):
+        raise ValueError('unsupported navigation mode')
+    result = []
+    if start_index is not None:
+        if type(start_index) is not int or start_index < 1:
+            raise ValueError('start index must be a positive integer')
+        result += ['-p', f'start_index:={start_index}']
+    if switch_distance is not None:
+        if type(switch_distance) not in (float, int) or not isfinite(switch_distance) or switch_distance <= 0:
+            raise ValueError('switch distance must be finite and positive')
+        key = 'default_threshold' if mode == 'to_pose' else 'section_switch_distance'
+        result += ['-p', f'{key}:={float(switch_distance)}']
+    if base_frame is not None:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*', base_frame):
+            raise ValueError('invalid base frame')
+        result += ['-p', f'base_frame:={base_frame}']
+    return result
+
+
+def isolated_args(namespace, waypoints, mode, loop, navigation_only=False, *,
+                  start_index=None, switch_distance=None, base_frame=None):
     require_isolated(namespace)
     return [
         '--ros-args', '-r', f'__ns:={namespace}', '-r', '__node:=care_patrol_follower',
@@ -70,6 +92,7 @@ def isolated_args(namespace, waypoints, mode, loop, navigation_only=False):
         '-p', f'waypoint_file:={waypoints}', '-p', f'navigation_mode:={mode}',
         '-p', f'loop:={str(loop).lower()}',
         '-p', f'navigation_only:={str(navigation_only).lower()}',
+        *waypoint_options(mode, start_index=start_index, switch_distance=switch_distance, base_frame=base_frame),
     ]
 
 
@@ -112,7 +135,8 @@ def require_supervised(namespace):
         raise ValueError('supervised candidate requires /care_patrol, domain 54')
 
 
-def supervised_args(namespace, waypoints, mode, loop, navigation_only=False):
+def supervised_args(namespace, waypoints, mode, loop, navigation_only=False, *,
+                    start_index=None, switch_distance=None, base_frame=None):
     require_supervised(namespace)
     # Root namespace is essential for the existing Nav2 action and hardware
     # topics. Only the research messages use /care_patrol; do not remap drive.
@@ -120,4 +144,5 @@ def supervised_args(namespace, waypoints, mode, loop, navigation_only=False):
             '-p', 'use_sim_time:=false', '-p', 'stop_on_failure:=true',
             '-p', f'waypoint_file:={waypoints}', '-p', f'navigation_mode:={mode}',
             '-p', f'loop:={str(loop).lower()}',
-            '-p', f'navigation_only:={str(navigation_only).lower()}']
+            '-p', f'navigation_only:={str(navigation_only).lower()}',
+            *waypoint_options(mode, start_index=start_index, switch_distance=switch_distance, base_frame=base_frame)]

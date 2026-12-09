@@ -29,9 +29,9 @@ from std_srvs.srv import SetBool
 
 class Trial:
     def __init__(self, waypoints, mode, loop, *, dynamic_map_tf=False,
-                 ignore_terminal_map_change=False):
+                 ignore_terminal_map_change=False, **waypoint_options):
         self.namespace = '/care_patrol_trial_' + uuid4().hex[:12]
-        rclpy.init(args=isolated_args(self.namespace, waypoints, mode, loop))
+        rclpy.init(args=isolated_args(self.namespace, waypoints, mode, loop, **waypoint_options))
         self.nav = MockNav2(
             self.namespace, mode, dynamic_map_tf=dynamic_map_tf,
         )
@@ -161,13 +161,13 @@ def trial_factory(monkeypatch, tmp_path):
                      '- {x: 12.0, y: 0.0, angle_radians: 0.0}\n')
     trials = []
 
-    def create(mode='to_pose', loop=False, *, dynamic_map_tf=False, terminal_marker=False):
+    def create(mode='to_pose', loop=False, *, dynamic_map_tf=False, terminal_marker=False, **waypoint_options):
         if terminal_marker:
             route.write_text(route.read_text().replace(
                 'x: 12.0, y: 0.0, angle_radians: 0.0}',
                 'x: 12.0, y: 0.0, angle_radians: 0.0, change_map: same-floor-end}'))
         trial = Trial(route, mode, loop, dynamic_map_tf=dynamic_map_tf,
-                      ignore_terminal_map_change=terminal_marker)
+                      ignore_terminal_map_change=terminal_marker, **waypoint_options)
         trials.append(trial)
         return trial
 
@@ -743,3 +743,25 @@ def test_single_floor_terminal_marker_loops_without_map_switch(trial_factory):
     assert trial.follower.map_switch is None
     assert trial.status['phase'] == 'running'
     assert route.read_bytes() == original
+
+
+@pytest.mark.parametrize('mode', ['to_pose', 'through_poses'])
+def test_integration_selected_start_and_resume(trial_factory, mode):
+    """Operator choices reach the existing parent; no hardware endpoints."""
+    prefix = os.environ.get('ROBOTBASE_TF_PREFIX', 'robot')
+    threshold = 1.0 if mode == 'to_pose' else 6.0
+    trial = trial_factory(mode, loop=True, start_index=2, switch_distance=threshold,
+                          base_frame=f'{prefix}/base_footprint')
+    assert trial.follower.get_parameter('start_index').value == 2
+    key = 'default_threshold' if mode == 'to_pose' else 'section_switch_distance'
+    assert trial.follower.get_parameter(key).value == threshold
+    assert trial.follower.get_parameter('base_frame').value == f'{prefix}/base_footprint'
+    trial.start()
+    expected = (8.0,) if mode == 'to_pose' else (8.0, 12.0)
+    assert trial.nav.goals[0] == expected
+    stopped = trial.stop()
+    trial.absence()
+    trial.c()
+    trial.wait(lambda: trial.status['phase'] == 'running')
+    assert trial.nav.goals == [expected, expected]
+    assert trial.nav.locks == [True, False]

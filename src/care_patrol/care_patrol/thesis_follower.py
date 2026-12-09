@@ -82,6 +82,7 @@ class CarePatrolFollower(renya.WaypointFollower):
         self.start_dispatched = False
         self.own_lock = False
         self.nav_active = {}
+        self.nav_status_invalid = False
         if rclpy.get_default_context().get_domain_id() != int(os.environ['ROS_DOMAIN_ID']):
             raise RuntimeError('ROS context domain differs from isolated environment')
         self.parent_version = reviewed_parent()
@@ -234,7 +235,9 @@ class CarePatrolFollower(renya.WaypointFollower):
             endpoints = self.get_publishers_info_by_topic(topic)
             return (len(endpoints) == 1 and endpoints[0].node_name == name
                     and endpoints[0].node_namespace == '/')
-        return (sole('/cmd_vel', 'twist_mux')
+        return (sole('/navigate_to_pose/_action/status', 'bt_navigator')
+                and sole('/navigate_through_poses/_action/status', 'bt_navigator')
+                and sole('/cmd_vel', 'twist_mux')
                 and sole('/cmd_vel_direct', self.get_name())
                 and not self.get_publishers_info_by_topic('/cmd_vel_teleop')
                 and sole('/roboteq/drive_diagnostics', 'roboteq_ros2_driver')
@@ -243,14 +246,27 @@ class CarePatrolFollower(renya.WaypointFollower):
     def _on_nav_status(self, message, action):
         active = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
                   GoalStatus.STATUS_CANCELING)
+        terminal = (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED,
+                    GoalStatus.STATUS_ABORTED)
+        if any(item.status not in active + terminal for item in message.status_list):
+            self.nav_status_invalid = True
         self.nav_active[action] = {bytes(item.goal_info.goal_id.uuid)
                                    for item in message.status_list if item.status in active}
         if self.phase not in ('waiting', 'fault') and self._foreign_goal():
             self._fault('unowned navigation goal observed')
 
+    def _nav_status_ready(self):
+        # A fresh Follower must observe both action streams itself; an earlier
+        # audit or a missing status message is not evidence of idle.
+        return (not self.supervised or
+                (set(self.nav_active) == {'navigate_to_pose', 'navigate_through_poses'}
+                 and not self._foreign_goal()))
+
     def _foreign_goal(self):
         if not self.supervised:
             return False
+        if self.nav_status_invalid:
+            return True
         owned = {bytes(item.goal_id.uuid) for item in self.goal_records.values()}
         return any(ids - owned for ids in self.nav_active.values())
 
@@ -807,6 +823,7 @@ class CarePatrolFollower(renya.WaypointFollower):
             self._check_vision(now)
             if (self.absent >= SAMPLES and fresh(self.last_capture, FRAME_AGE, now)
                     and tf_ready and self._owns_stop() and self.action_client.server_is_ready()
+                    and self._nav_status_ready()
                     and self._drive_ready(stationary=True)
                     and (not self.supervised or self.drive_sample['last_stop_request'] != 'true')):
                 if self._send_current_goal():
@@ -911,6 +928,9 @@ def main():
     parser.add_argument('--waypoints', required=True)
     parser.add_argument('--mode', choices=('to_pose', 'through_poses'), default='to_pose')
     parser.add_argument('--loop', action='store_true')
+    parser.add_argument('--start-index', type=int)
+    parser.add_argument('--switch-distance', type=float)
+    parser.add_argument('--base-frame')
     parser.add_argument('--navigation-only', action='store_true',
                         help='explicitly ignore legacy target A/B markers (parent behavior)')
     parser.add_argument('--ignore-terminal-map-change', action='store_true',
@@ -918,6 +938,8 @@ def main():
     parser.add_argument('--supervised', action='store_true')
     parser.add_argument('--approve-existing-drive', action='store_true')
     args = parser.parse_args()
+    options = dict(start_index=args.start_index, switch_distance=args.switch_distance,
+                   base_frame=args.base_frame)
     if args.supervised:
         require_supervised(args.namespace)
         if not SUPERVISED_RELEASE_REVIEWED:
@@ -932,13 +954,13 @@ def main():
                  'confirmed by supervisor? Type APPROVED: ') != 'APPROVED':
             parser.error('trial not approved')
         ros_args = supervised_args(args.namespace, args.waypoints, args.mode, args.loop,
-                                   args.navigation_only)
+                                   args.navigation_only, **options)
     else:
         require_isolated(args.namespace)
         if args.approve_existing_drive:
             parser.error('approval is not an isolated trial argument')
         ros_args = isolated_args(args.namespace, args.waypoints, args.mode, args.loop,
-                                 args.navigation_only)
+                                 args.navigation_only, **options)
     request = renya.ShutdownRequest()
     handlers = {}
     node = None
