@@ -276,11 +276,11 @@ class App:
         self.phase=tk.StringVar(value='未起動'); self.counters=tk.StringVar(value='WP – / 30　停止 0回　再開 0回')
         self.hint=tk.StringVar(value='起動するだけでは車体は動きません。')
         self.record=tk.StringVar(); self.loop=tk.BooleanVar(value=False)
-        root.title('ココちゃん 卒研巡回'); root.geometry('780x620'); root.minsize(660,540)
+        root.title('ココ介護'); root.geometry('780x620'); root.minsize(660,540)
         style=ttk.Style(root); style.configure('Big.TButton',font=('Sans',13),padding=10)
         style.configure('Title.TLabel',font=('Sans',22,'bold')); style.configure('Status.TLabel',font=('Sans',19,'bold'))
         f=ttk.Frame(root,padding=20); f.pack(fill='both',expand=True)
-        ttk.Label(f,text='ココちゃん　卒研巡回',style='Title.TLabel').pack(anchor='w')
+        ttk.Label(f,text='ココ介護',style='Title.TLabel').pack(anchor='w')
         ttk.Label(f,text='15F / 全30地点 / 実験用低速 ±0.15 m/s',foreground='#555555').pack(anchor='w',pady=(0,16))
         self.basebtn=ttk.Button(f,text='① 卒研用Roboteq・Nav2起動',command=self.start_base,style='Big.TButton'); self.basebtn.pack(fill='x')
         ttk.Label(f,text='センサー・Sensor Fusion・RVizは通常のLauncher2。すでに卒研用基盤を起動済みなら①は不要。',wraplength=720).pack(anchor='w',pady=6)
@@ -515,8 +515,8 @@ def install():
     # Standard desktop entry. No global changes, no auto-run at login.
     def quote(s): return '"'+str(s).replace('\\','\\\\').replace('"','\\"').replace('$','\\$').replace('`','\\`').replace('%','%%')+'"'
     desktop=apps/'care-patrol-thesis.desktop'
-    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココちゃん 卒研巡回\nExec='+quote(sys.executable)+' '+quote(target)+'\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
-    print('アプリ登録完了: ココちゃん 卒研巡回',flush=True)
+    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココ介護\nExec='+quote(sys.executable)+' '+quote(target)+'\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
+    print('アプリ登録完了: ココ介護',flush=True)
 
 
 def main():
