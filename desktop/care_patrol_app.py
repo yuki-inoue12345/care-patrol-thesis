@@ -263,7 +263,8 @@ class RunState:
 
 
 class App:
-    def __init__(self,root):
+    def __init__(self,root,external_base=False):
+        self.external_base=external_base
         import tkinter as tk
         from tkinter import ttk, messagebox
         self.tk,self.ttk,self.mb=tk,ttk,messagebox
@@ -282,14 +283,15 @@ class App:
         f=ttk.Frame(root,padding=20); f.pack(fill='both',expand=True)
         ttk.Label(f,text='ココ介護',style='Title.TLabel').pack(anchor='w')
         ttk.Label(f,text='15F / 全30地点 / 実験用低速 ±0.15 m/s',foreground='#555555').pack(anchor='w',pady=(0,16))
-        self.basebtn=ttk.Button(f,text='① 卒研用Roboteq・Nav2起動',command=self.start_base,style='Big.TButton'); self.basebtn.pack(fill='x')
-        ttk.Label(f,text='センサー・Sensor Fusion・RVizは通常のLauncher2。すでに卒研用基盤を起動済みなら①は不要。',wraplength=720).pack(anchor='w',pady=6)
-        self.prepbtn=ttk.Button(f,text='② 接続準備（自動確認）',command=self.prepare,style='Big.TButton'); self.prepbtn.pack(fill='x')
+        self.basebtn=ttk.Button(f,text='① 卒研用Roboteq・Nav2起動',command=self.start_base,style='Big.TButton')
+        if not self.external_base: self.basebtn.pack(fill='x')
+        ttk.Label(f,text=('外部で承認済み低速基盤を起動し、RVizで自己位置を設定してください。通常版のままでは未対応です。' if self.external_base else 'センサー・Sensor Fusion・RVizは通常のLauncher2。すでに卒研用基盤を起動済みなら①は不要。'),wraplength=720).pack(anchor='w',pady=6)
+        self.prepbtn=ttk.Button(f,text='接続準備（自動確認）' if self.external_base else '② 接続準備（自動確認）',command=self.prepare,style='Big.TButton'); self.prepbtn.pack(fill='x')
         ttk.Label(f,textvariable=self.status,wraplength=720).pack(anchor='w',pady=8)
         row=ttk.Frame(f); row.pack(fill='x')
         ttk.Label(row,text='承認記録').pack(side='left'); self.entry=ttk.Entry(row,textvariable=self.record,width=20); self.entry.pack(side='left',padx=8)
         self.loopbox=ttk.Checkbutton(row,text='連続周回（未選択は1周）',variable=self.loop); self.loopbox.pack(side='left')
-        self.startbtn=ttk.Button(f,text='③ 巡回開始',command=self.start_patrol,style='Big.TButton'); self.startbtn.pack(fill='x',pady=(8,12))
+        self.startbtn=ttk.Button(f,text='巡回開始' if self.external_base else '③ 巡回開始',command=self.start_patrol,style='Big.TButton'); self.startbtn.pack(fill='x',pady=(8,12))
         ttk.Separator(f).pack(fill='x')
         ttk.Label(f,textvariable=self.phase,style='Status.TLabel').pack(anchor='w',pady=(12,3))
         ttk.Label(f,textvariable=self.counters,font=('Sans',13)).pack(anchor='w')
@@ -299,7 +301,8 @@ class App:
         self.endbtn=ttk.Button(row,text='巡回終了 (Q)',style='Big.TButton',command=self.end); self.endbtn.pack(side='left',fill='x',expand=True,padx=(6,0))
         row=ttk.Frame(f); row.pack(fill='x',pady=10)
         self.abortbtn=ttk.Button(row,text='中止（駆動遮断後）',command=self.abort); self.abortbtn.pack(side='left')
-        self.stopbasebtn=ttk.Button(row,text='基盤終了',command=self.stop_base); self.stopbasebtn.pack(side='left',padx=8)
+        self.stopbasebtn=ttk.Button(row,text='基盤終了',command=self.stop_base)
+        if not self.external_base: self.stopbasebtn.pack(side='left',padx=8)
         ttk.Button(row,text='詳細ログ',command=self.open_log).pack(side='right')
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.bind('<KeyPress-c>',self.key_resume); root.bind('<KeyPress-C>',self.key_resume)
@@ -318,6 +321,7 @@ class App:
     def ask(self,title,txt): return self.mb.askyesno(title,txt,default='no',parent=self.root)
     def error(self,e): self.status.set('中断: '+str(e)); self.refresh()
     def start_base(self):
+        if self.external_base: return
         if self.base or self.job or self.unclean: return
         if not self.ask('基盤起動','Launcher2ではRoboteq・Nav2を起動せず、センサー・twist_mux・Sensor Fusionを起動済みですか？\n責任者が独立駆動遮断・外部Goal停止・Keyop停止・二重起動なしを確認した場合のみ「はい」。'): return
         try:
@@ -469,7 +473,7 @@ class App:
         if s.kind=='audit':
             r=self.audit_result or {}
             self.audit_state=r.get('state','blocked') if not self.unclean else 'blocked'
-            if self.audit_state=='ready' and value['code']==0: self.status.set('接続確認合格。③で巡回開始できます。')
+            if self.audit_state=='ready' and value['code']==0: self.status.set('接続確認合格。巡回開始ボタンで開始できます。')
             elif self.audit_state=='probe' and value['code']==0:
                 self.status.set('Nav2起動直後の接続準備が必要です。')
                 if not self.after_probe: self.start_probe()
@@ -522,6 +526,7 @@ def install():
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--install',action='store_true'); p.add_argument('--audit-worker')
+    p.add_argument('--external-base',action='store_true')
     args=p.parse_args()
     if args.audit_worker: return audit_worker(args.audit_worker)
     if args.install:
@@ -532,7 +537,7 @@ def main():
     with (STATE/'instance.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise RuntimeError('すでにアプリが起動しています。')
-        root=tk.Tk(); App(root); root.mainloop()
+        root=tk.Tk(); App(root,args.external_base); root.mainloop()
     return 0
 
 if __name__=='__main__':
