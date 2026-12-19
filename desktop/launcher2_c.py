@@ -6,7 +6,7 @@ import sys
 
 import yaml
 
-from care_profile_c import BASE, DRIVER, NAV, LOCK, candidate, check_inputs, digest, fragment, load, require
+from care_profile_c import BASE, DRIVER, NAV, LOCK, candidate, check_inputs, digest, fragment, require
 
 PRESET = '実機基本（介護）'
 ITEMS = [DRIVER, *BASE[1:]]
@@ -14,14 +14,18 @@ LABELS = {DRIVER: 'Roboteq（介護）', NAV: 'Nav2（介護低速）'}
 
 
 def additions(root, overlay, profile):
-    check_inputs(root, json.loads(LOCK.read_text()))
-    source = root / 'params/real'
-    d, n = candidate(load(source/'roboteq.yaml'), load(source/'nav2.yaml'))
+    driver, nav, details = check_inputs(root, json.loads(LOCK.read_text()))
+    report = json.loads((profile/'review.json').read_text())
+    require(all(report.get(k) == v for k, v in details.items())
+            and report.get('motion_authorized') is False and report.get('launch_enabled') is False,
+            '未承認候補の生成記録が一致しません')
+    d, n = candidate(driver, nav)
     hashes = {}
     for name, value in [('roboteq.yaml', d), ('params/real/nav2.yaml', n)]:
         path = profile/name
-        require(path.read_text() == yaml.safe_dump(value, sort_keys=False), f'設定差分あり: {name}')
+        require(path.read_bytes() == yaml.safe_dump(value, sort_keys=False).encode(), f'設定差分あり: {name}')
         hashes[name] = digest(path)
+    require(all(report['sha256'].get(k) == v for k, v in hashes.items()), '生成物ハッシュ不一致')
     text = fragment(root, overlay, profile, hashes)
     require((profile/'care.aliases.preview').read_text() == text, '起動項目が変更されています')
     env = f'source {root}/bash/activate_koko_env.sh'

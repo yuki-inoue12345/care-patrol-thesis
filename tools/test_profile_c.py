@@ -192,3 +192,90 @@ def test_launcher_integration(layout):
     app.launch_preset(PRESET, ITEMS)
     app.launch_preset('実機基本', BASE)
     assert calls == ['実機基本']
+
+
+@pytest.fixture
+def site(layout, monkeypatch):
+    """Reproduce the reported paths, never substitute test hashes in production."""
+    import care_profile_c
+    import launcher2_c
+    root, _, out = layout
+    real = root/'params/real'
+    driver = real/'roboteq.yaml'
+    nav = real/'nav2.yaml'
+    driver.write_bytes(b'# test comment\n' + driver.read_bytes())
+    data = yaml.safe_load(nav.read_bytes())
+    data['amcl']['ros__parameters']['alpha5'] = 0.
+    ctrl = data['controller_server']['ros__parameters']
+    ctrl['goal_checker_plugins'].append('elevator_entry_goal_checker')
+    ctrl['elevator_entry_goal_checker'] = dict(plugin='nav2_controller::SimpleGoalChecker',
+                                              stateful=False, xy_goal_tolerance=.07, yaw_goal_tolerance=.12)
+    nav.write_text(yaml.safe_dump(data))
+    lock = json.loads(LOCK.read_text())
+    for key in lock['nuc']['files']:
+        lock['nuc']['files'][key] = digest(root/key)
+    simulated = out.parent/'test-lock.json'
+    shutil.copyfile(LOCK.parent/lock['patch'], simulated.parent/lock['patch'])
+    simulated.write_text(json.dumps(lock))
+    for module in (care_profile_c, launcher2_c):
+        monkeypatch.setattr(module, 'LOCK', simulated)
+    return layout, data, lock
+
+
+def test_site_roundtrip(site):
+    from launcher2_c import additions
+    layout, original, lock = site
+    root, _, out = layout
+    report = prepare(*layout)
+    assert report['source'] == 'nuc' and report['inputs'] == lock['nuc']['files']
+    assert report['wheel_circumference'] == .594 and report['legacy_trial_wheel_circumference'] == .6283
+    assert not any(report[k] for k in ('launch_enabled','motion_authorized','calibration_verified'))
+    assert report['roboteq'] == {'roboteq_ros2_driver.ros__parameters.drive_diagnostics_active_queries':[None, False]}
+    assert len(report['nav2']) == 4
+    assert {k:digest(root/k) for k in report['inputs']} == report['inputs']
+    new = yaml.safe_load((out/'params/real/nav2.yaml').read_text())
+    assert original['amcl'] == new['amcl']
+    ctrl = new['controller_server']['ros__parameters']
+    for key in ('goal_checker', 'elevator_entry_goal_checker', 'goal_checker_plugins'):
+        assert ctrl[key] == original['controller_server']['ros__parameters'][key]
+    assert ctrl['FollowPath']['vx_max'] == .15
+    assert 'nav2_bringup_real.sh' in additions(*layout)[NAV]
+    report['motion_authorized'] = True
+    (out/'review.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError):
+        additions(*layout)
+
+
+@pytest.mark.parametrize('name', ['nav2', 'roboteq'])
+def test_site_mixed_pair_rejected(site, name):
+    layout, _, _ = site
+    rel = f'params/real/{name}.yaml'
+    shutil.copyfile(Path(os.environ['CARE_RENYA'])/rel, layout[0]/rel)
+    with pytest.raises(ValueError, match='未確認'):
+        prepare(*layout)
+    assert not layout[2].exists()
+
+
+@pytest.mark.parametrize('case', ['alpha', 'plugin', 'extra', 'order', 'wheel', 'bool', 'tolerance'])
+def test_semantic_guard_is_independent_of_raw_hash(site, case):
+    from care_profile_c import check_nuc
+    layout, nav, lock = site
+    driver = yaml.safe_load((layout[0]/'params/real/roboteq.yaml').read_bytes())
+    ctrl = nav['controller_server']['ros__parameters']
+    checker = ctrl['elevator_entry_goal_checker']
+    if case == 'alpha':
+        nav['amcl']['ros__parameters']['alpha5'] = False
+    elif case == 'plugin':
+        checker['plugin'] = 'unknown'
+    elif case == 'extra':
+        ctrl['FollowPath']['vx_max'] = 1.
+    elif case == 'order':
+        ctrl['goal_checker_plugins'].reverse()
+    elif case == 'wheel':
+        driver['roboteq_ros2_driver']['ros__parameters']['wheel_circumference'] = .6283
+    elif case == 'bool':
+        checker['stateful'] = 0
+    else:
+        checker['xy_goal_tolerance'] = float('nan')
+    with pytest.raises(ValueError):
+        check_nuc(driver, nav, lock['nuc'])

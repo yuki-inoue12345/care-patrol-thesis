@@ -24,5 +24,25 @@
     "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp": "c76fe601fde807e03342a0d875d4057addd4f5cdfa9f570e8bd510455f19108e",
     "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc": "ac94b3834c2f93b335a5d4464cc4a55cd81e730b9df058d10157f3661129ca97",
     "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp": "6efe495824a5bb7c8e18d7753e7c679e243f0fa5e55dbc1e7fd97bd1723a08ca"
-  }
+  },
+  "nuc": {
+    "files": {
+      "params/real/roboteq.yaml": "b209b8dc87df710df52d51a481befacf941afd9ccf8d9f52184728f9753f2800",
+      "params/real/nav2.yaml": "5609022ac1ed9f48a01f7d3f7b21b53837255adfd69f75a0e8247fb3f7bb117f"
+    },
+    "base_semantic_sha256": {
+      "roboteq": "e0de1e501363f8af2b0dd13ad216567076fb481a2f04523b9429782f44f5193a",
+      "nav2": "7a99a4ee217a01f32079705db42f97476ddfb6f98749b648aeba72a1b3060671"
+    },
+    "wheel_circumference": 0.594,
+    "alpha5": 0.0,
+    "goal_checker_plugins": [
+      "goal_checker",
+      "elevator_entry_goal_checker"
+    ],
+    "plugin": "nav2_controller::SimpleGoalChecker",
+    "calibration_verified": false,
+    "legacy_trial_wheel_circumference": 0.6283
+  },
+  "preview_ui_sha256": "122cb81e5772bb846b494ee121f0cb3d626bf1885a2e98e049f0b3460b921d3c"
 }

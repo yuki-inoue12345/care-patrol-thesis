@@ -1,5 +1,7 @@
 """Build an offline Launcher2 add-on for review. Never install or run it."""
 import argparse
+import copy
+import math
 import hashlib
 import json
 from pathlib import Path
@@ -7,7 +9,7 @@ import re
 
 import yaml
 
-from care_profile import BASE, candidate, diff, load, read_aliases, require
+from care_profile import BASE, candidate, diff, read_aliases, require
 
 LOCK = Path(__file__).resolve().parents[1] / 'integration/care-c.json'
 DRIVER = 'koko_care_roboteq'
@@ -36,12 +38,62 @@ def check_goal_checkers(nav):
         require(isinstance(plugin, str) and plugin.strip(), f'{name}.plugin が未定義です')
 
 
+def semantic_hash(value):
+    data = json.dumps(value, sort_keys=True, allow_nan=False, separators=(',', ':'))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def check_nuc(driver, nav, spec):
+    # Remove only the three reported site differences from a verification copy.
+    # Keep the actual YAML values, including tolerances, for the profile.
+    baseline = spec['base_semantic_sha256']
+    require(semantic_hash(driver) == baseline['roboteq'], 'Roboteqの設定値が基準と異なります')
+    params = driver['roboteq_ros2_driver']['ros__parameters']
+    require(params['wheel_circumference'] == spec['wheel_circumference']
+            and 'drive_diagnostics_active_queries' not in params, '未確認の通常ドライバ設定')
+    normal = copy.deepcopy(nav)
+    alpha = normal['amcl']['ros__parameters'].pop('alpha5', None)
+    require(type(alpha) is float and alpha == spec['alpha5'], 'alpha5 不一致')
+    ctrl = normal['controller_server']['ros__parameters']
+    require(ctrl['goal_checker_plugins'] == spec['goal_checker_plugins'], 'Goal Checker一覧不一致')
+    ctrl['goal_checker_plugins'] = ['goal_checker']
+    extra = ctrl.pop('elevator_entry_goal_checker', None)
+    require(isinstance(extra, dict) and extra.get('plugin') == spec['plugin'],
+            'elevator_entry_goal_checker の型不一致')
+    tolerances = {'xy_goal_tolerance', 'yaw_goal_tolerance'}
+    require(set(extra) <= tolerances | {'plugin', 'stateful'}
+            and type(extra.get('stateful', True)) is bool, '未確認のGoal Checker設定')
+    for key in tolerances.intersection(extra):
+        value = extra[key]
+        require(type(value) is float and math.isfinite(value) and value >= 0, f'{key} が不正です')
+    require(semantic_hash(normal) == baseline['nav2'], '実機固有の3項目以外に差分があります')
+    return extra
+
+
 def check_inputs(root, lock):
-    check_goal_checkers(load(root / 'params/real/nav2.yaml'))
-    for name, expected in (lock['renya_files'] | lock['before']).items():
-        require(digest(root / name) == expected, f'未確認のRenyaファイル: {name}')
+    spec = lock['nuc']
+    # Parse the exact bytes we hashed. Never mix the two approved input sets.
+    raw = {name: (root/name).read_bytes() for name in spec['files']}
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+    driver = yaml.safe_load(raw['params/real/roboteq.yaml'])
+    nav = yaml.safe_load(raw['params/real/nav2.yaml'])
+    check_goal_checkers(nav)
+    site = hashes == spec['files']
+    expected = lock['renya_files'] | lock['before']
+    if site:
+        expected.update(spec['files'])
+    for name, value in expected.items():
+        actual = hashes[name] if name in hashes else digest(root/name)
+        require(actual == value, f'未確認のRenyaファイル: {name}')
     require(digest(LOCK.parent / lock['patch']) == lock['patch_sha256'],
             'Roboteqパッチ不一致')
+    details = dict(source='nuc' if site else 'upstream', inputs=hashes, calibration_verified=False)
+    details['wheel_circumference'] = driver['roboteq_ros2_driver']['ros__parameters']['wheel_circumference']
+    details['legacy_trial_wheel_circumference'] = spec['legacy_trial_wheel_circumference']
+    if site:
+        details['alpha5'] = nav['amcl']['ros__parameters']['alpha5']
+        details['elevator_entry_goal_checker'] = check_nuc(driver, nav, spec)
+    return driver, nav, details
 
 
 def fragment(root, overlay, output, hashes):
@@ -75,18 +127,16 @@ def prepare(root, overlay, output):
             '出力先はRenyaとoverlayの外に指定してください')
     require(not overlay.is_relative_to(root), '通常環境と別のoverlayが必要です')
     lock = json.loads(LOCK.read_text())
-    check_inputs(root, lock)
-    real = root / 'params/real'
-    driver, nav = load(real / 'roboteq.yaml'), load(real / 'nav2.yaml')
+    driver, nav, details = check_inputs(root, lock)
     passive, slow = candidate(driver, nav)
     report = dict(launch_enabled=False, motion_authorized=False,
-                  renya=lock['renya'], overlay_verified=False,
+                  renya=lock['renya'], overlay_verified=False, **details,
                   roboteq=diff(driver, passive), nav2=diff(nav, slow))
     files = {'roboteq.yaml': yaml.safe_dump(passive, sort_keys=False),
              'params/real/nav2.yaml': yaml.safe_dump(slow, sort_keys=False)}
     hashes = {name: hashlib.sha256(data.encode()).hexdigest() for name, data in files.items()}
     extra = fragment(root, overlay, output, hashes)
-    check_inputs(root, lock)
+    require(check_inputs(root, lock)[2] == details, '生成中に設定が変更されました')
     output.mkdir(mode=0o700, exist_ok=False)
     (output / 'params/real').mkdir(parents=True)
     for name, data in files.items():
