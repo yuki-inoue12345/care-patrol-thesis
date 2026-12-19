@@ -134,3 +134,61 @@ def test_separation(layout):
     with pytest.raises(ValueError):
         prepare(root, overlay, output.with_name("bad'path"))
     assert not output.exists()
+
+
+def test_nuc_checker_missing(layout):
+    from care_profile_c import check_goal_checkers
+    root, _, out = layout
+    path = root/'params/real/nav2.yaml'
+    raw = yaml.safe_load(path.read_text())
+    raw['amcl']['ros__parameters']['alpha5'] = 0.
+    ctrl = raw['controller_server']['ros__parameters']
+    ctrl['goal_checker_plugins'].append('elevator_entry_goal_checker')
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match='elevator_entry_goal_checker.plugin'):
+        prepare(*layout)
+    assert not out.exists()
+    ctrl['elevator_entry_goal_checker'] = dict(ctrl['goal_checker'])
+    check_goal_checkers(raw)
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match='未確認'):
+        prepare(*layout)
+
+
+def test_launcher_integration(layout):
+    from launcher2_c import additions, extend, ITEMS, PRESET
+    from types import SimpleNamespace
+    prepare(*layout)
+    commands = additions(*layout)
+    assert 'nav2_bringup_real.sh' in commands[NAV]
+    assert 'params_file:=' in commands[DRIVER]
+    calls = []
+
+    class Base:
+        def load_aliases(self):
+            self.button_map = dict.fromkeys(BASE)
+            self.preset_layout = SimpleNamespace(count=lambda: 1, itemAt=lambda i: SimpleNamespace(widget=lambda: self))
+
+        def add_group(self, title):
+            return None, None
+
+        def add_button(self, layout, name, command, label, group):
+            self.button_map[name] = self
+
+        def setEnabled(self, enabled):
+            assert enabled is False
+
+        def setToolTip(self, reason):
+            assert reason
+
+        def add_preset_button(self, name, items):
+            assert name == PRESET and items == [DRIVER, *BASE[1:]]
+
+        def launch_preset(self, name, items):
+            calls.append(name)
+
+    app = extend(Base, commands, 'review')()
+    app.load_aliases()
+    app.launch_preset(PRESET, ITEMS)
+    app.launch_preset('実機基本', BASE)
+    assert calls == ['実機基本']

@@ -186,6 +186,13 @@ class Session:
                     f.write(data); f.flush()
                     chunk=decoder.decode(data).replace('\r','')
                     buf+=chunk
+                    if self.kind == 'run':
+                        if not self.prompt_seen and 'GUIによる現場確認を待機: ' in buf:
+                            self.prompt_seen = True
+                            self.events.put((self, 'isolation', None))
+                        elif self.prompt_seen and 'confirmed by supervisor? Type APPROVED: ' in buf:
+                            buf = buf.split('confirmed by supervisor? Type APPROVED: ', 1)[1]
+                            self.events.put((self, 'approval', None))
                     prompt=PROMPTS.get(self.kind)
                     if prompt and not self.prompt_seen and prompt in buf:
                         self.prompt_seen=True
@@ -519,14 +526,16 @@ def install():
     # Standard desktop entry. No global changes, no auto-run at login.
     def quote(s): return '"'+str(s).replace('\\','\\\\').replace('"','\\"').replace('$','\\$').replace('`','\\`').replace('%','%%')+'"'
     desktop=apps/'care-patrol-thesis.desktop'
-    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココ介護\nExec='+quote(sys.executable)+' '+quote(target)+'\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
+    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココ介護\nExec='+quote(sys.executable)+' '+quote(target)+' --external-base\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
     print('アプリ登録完了: ココ介護',flush=True)
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--install',action='store_true'); p.add_argument('--audit-worker')
-    p.add_argument('--external-base',action='store_true')
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument('--external-base',dest='external_base',action='store_true',default=True)
+    mode.add_argument('--legacy-trial',dest='external_base',action='store_false')
     args=p.parse_args()
     if args.audit_worker: return audit_worker(args.audit_worker)
     if args.install:
@@ -537,7 +546,13 @@ def main():
     with (STATE/'instance.lock').open('a') as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise RuntimeError('すでにアプリが起動しています。')
-        root=tk.Tk(); App(root,args.external_base); root.mainloop()
+        root=tk.Tk()
+        if args.external_base:
+            from external_patrol import ExternalApp
+            ExternalApp(root)
+        else:
+            App(root)
+        root.mainloop()
     return 0
 
 if __name__=='__main__':

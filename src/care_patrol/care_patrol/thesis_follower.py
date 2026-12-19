@@ -397,6 +397,21 @@ class CarePatrolFollower(renya.WaypointFollower):
                 self._begin_stop()
             response.success = True
         elif self.manual_hold:
+            if self.phase != 'held':
+                response.message = 'Wait for confirmed standstill'
+                return response
+            if not self.event:
+                # Manual-only stop: bind the actual clear observation to the
+                # same evidence/ACK protocol. Never fabricate a person detection.
+                if (not self.camera or self.latest_present is not False or self.absent < SAMPLES
+                        or not fresh(self.last_capture, FRAME_AGE) or not self.tracker.confirmed
+                        or not self._owns_stop() or not self._drive_ready(stationary=True, stopped=True)):
+                    response.message = 'Manual hold retained: stop or absence not confirmed'
+                    return response
+                self.event = f'manual_{self.camera}_{self.last_seq}'
+                self.event_timing['event_id'] = self.event
+                self.person_search_started_at = self.get_clock().now()
+                self.absent = 0
             self.manual_hold = False
             if self.window:
                 self.window = uuid4().hex
@@ -636,6 +651,15 @@ class CarePatrolFollower(renya.WaypointFollower):
             return
         if self.phase == 'resuming':
             self._fault('person observed while a resume goal was pending')
+        elif self.phase == 'held' and self.event.startswith('manual_') and self.present >= SAMPLES:
+            # A later detection must have its own evidence and fresh arrival ACK.
+            self.event = data['event']
+            self.event_timing['event_id'] = self.event
+            self.person_search_arrival_acknowledged = False
+            self.person_search_ack_received_at = None
+            self.person_search_started_at = self.get_clock().now()
+            self.window = uuid4().hex
+            self._report()
         elif not self.event and self.present >= SAMPLES and self.phase in (
             'running', 'stopping', 'held',
         ):

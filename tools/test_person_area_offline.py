@@ -409,3 +409,62 @@ def test_map_dispatch_is_blocked(world):
     assert r.f.phase == 'fault'
     assert r.releases() == 0
     assert r.f.stop_publisher.messages[-1].data
+
+
+def set_hold(r, pause):
+    response = NS(success=False, message='')
+    return r.f._set_paused(NS(data=pause), response).success
+
+
+def test_manual_stop_uses_evidence_and_existing_resume(world):
+    r = Run(world)
+    h = r.f.action_client.accept()
+    saved = r.f.index
+    assert set_hold(r, True)
+    assert not set_hold(r, False)
+    r.hold(h)
+    assert not set_hold(r, False)
+    r.observe(False, 3)
+    r.sample()
+    assert set_hold(r, False)
+    assert r.f.event == f'manual_{r.camera}_{r.seq}'
+    assert r.f.absent == 0 and r.releases() == 0
+    r.observe(False, 3)
+    r.completion()
+    assert r.f.phase == 'held' and not r.releases()
+    r.resume()
+    assert r.f.index == saved and r.releases() == 1
+
+
+def test_manual_overlap_keeps_person_event(world):
+    r = Run(world)
+    h = r.f.action_client.accept()
+    assert set_hold(r, True)
+    r.hold(h)
+    r.observe(True, 3)
+    event = r.f.event
+    assert event == f'{r.camera}_{r.seq}'
+    assert set_hold(r, False)
+    assert r.f.event == event
+    r.ack()
+    r.completion()
+    assert r.f.phase == 'held' and r.releases() == 0
+
+
+def test_person_after_manual_clear_requires_new_ack(world):
+    r = Run(world)
+    h = r.f.action_client.accept()
+    assert set_hold(r, True)
+    r.hold(h)
+    r.observe(False, 3)
+    r.sample()
+    assert set_hold(r, False)
+    manual = r.f.event
+    r.ack()
+    r.observe(True, 3)
+    assert manual != r.f.event and not r.f.person_search_arrival_acknowledged
+    r.message('arrival_ack', event=manual, session=r.f.person_search_session_id)
+    r.observe(False, 3)
+    r.sample()
+    r.completion()
+    assert r.f.phase == 'held' and not r.releases()

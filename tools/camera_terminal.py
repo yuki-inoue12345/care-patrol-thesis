@@ -49,6 +49,9 @@ class Camera(Node):
         self.generation = None
         self.last_seq = 0
         self.candidates = deque(maxlen=4)
+        self.clear_frames = deque(maxlen=4)
+        self.pause_client = self.pause_pending = None
+        self.manual_used = False
         self.record = None
         self.failure = ''
         self.pending = None
@@ -88,7 +91,11 @@ class Camera(Node):
                 self.journal.update(updated)
             self.record = updated if self.record['event_id'] == event else None
         if event and self.record is None:
-            candidate = next((item for item in self.candidates if item[0] == event), None)
+            manual = event.startswith('manual_')
+            if manual:
+                self.manual_used = True
+            frames = self.clear_frames if manual else self.candidates
+            candidate = next((item for item in frames if item[0] == event), None)
             if candidate is None:
                 self.fail('matching detection frame for the event is unavailable')
                 return
@@ -96,7 +103,8 @@ class Camera(Node):
             self.record = {
                 'event_id': event, 'final_state': phase,
                 'follower_generation': self.generation, 'waypoint_index': status['index'],
-                'detection_capture_monotonic': capture, 'detected': True,
+                'detection_capture_monotonic': capture, 'detected': not manual,
+                'source': 'manual' if manual else 'person',
                 'count': observation.count, 'consecutive': SAMPLES, 'required': SAMPLES,
             }
             if timing.get('event_id') == event:
@@ -149,6 +157,8 @@ class Camera(Node):
         detected = bool(observation.detected or observation.count)
         if detected and fresh(capture, FRAME_AGE, now):
             self.candidates.append((event, image, observation, capture))
+        elif not detected and fresh(capture, FRAME_AGE, now) and self.status.get('manual_hold'):
+            self.clear_frames.append(('manual_' + event, image, observation, capture))
         self._send('observation', event=event, sequence=seq, present=detected, capture=capture)
 
     def completion_blocker(self, latest, now):
@@ -179,6 +189,41 @@ class Camera(Node):
         if not self.journal.evidence_saved(status['event']):
             return 'saving'
         return status.get('completion_blocker')
+
+    def request_hold(self, pause):
+        from std_srvs.srv import SetBool
+        if (not self.supervised or self.real_audit or self.failure or self.pending or self.pause_pending
+                or not fresh(self.status.get('sent'), FRAME_AGE)
+                or self.status.get('phase') != ('running' if pause else 'held')
+                or self.status.get('manual_hold') is not (not pause)):
+            return False
+        if self.pause_client is None:
+            self.pause_client = self.create_client(SetBool, '/care_patrol_follower/set_paused')
+        if not self.pause_client.service_is_ready():
+            return False
+        self.manual_used = True
+        self.pause_pending = self.pause_client.call_async(SetBool.Request(data=pause))
+        self.pause_deadline = monotonic() + 2.
+        return True
+
+    def operator_status(self, now):
+        if self.pause_pending:
+            if self.pause_pending.done():
+                response = self.pause_pending.result()
+                self.pause_pending = None
+                print('手動操作受付' if response.success else '手動操作拒否: ' + response.message, flush=True)
+            elif now > self.pause_deadline:
+                self.fail('manual pause service response timeout')
+        latest = self.feed.analyzed.get()
+        present = None
+        if latest is not None and fresh(latest[2][0][1], FRAME_AGE, now):
+            obs = latest[2][1]
+            present = bool(obs.detected or obs.count)
+        current = fresh(self.status.get('sent'), FRAME_AGE, now)
+        return dict(phase=self.status.get('phase') if current else None, index=self.status.get('index'),
+                    manual=self.status.get('manual_hold'), present=present, sent=now,
+                    pending=bool(self.pause_pending or self.pending),
+                    ready=self.completion_blocker(latest, now) is None)
 
     def complete(self):
         """Submit C against one snapshot and display the eventual Follower result."""
@@ -219,7 +264,8 @@ class Camera(Node):
             'end_reason': reason, 'operator_exit_acknowledged': acknowledged,
             'target_cycles': TARGET_CYCLES,
             'stops_confirmed': stops, 'resumes_confirmed': resumes,
-            'trial_passed': stops >= TARGET_CYCLES and resumes >= TARGET_CYCLES,
+            'manual_control_used': self.manual_used,
+            'trial_passed': not self.manual_used and stops >= TARGET_CYCLES and resumes >= TARGET_CYCLES,
             'last_phase': self.status.get('phase', 'waiting'),
             'fault_reason': self.failure or (
                 self.status.get('reason') if self.status.get('phase') == 'fault'
@@ -309,6 +355,7 @@ def main():
     preview_logged = False
     trace = deque(maxlen=512)
     terminal_state = None
+    next_status = 0.
     last_tick = monotonic()
     last_sent = 0
     try:
@@ -358,6 +405,9 @@ def main():
                         break
             now = monotonic()
             if args.terminal:
+                if supervised and now >= next_status:
+                    print('CARE_STATE=' + json.dumps(camera.operator_status(now)), flush=True)
+                    next_status = now + .2
                 status = camera.status
                 state = (status.get('phase', 'waiting'),
                          status.get('stops_confirmed', 0), status.get('resumes_confirmed', 0))
@@ -367,7 +417,10 @@ def main():
                 if select.select([sys.stdin], [], [], 0)[0]:
                     data = os.read(sys.stdin.fileno(), 4096)
                     command = data.decode(errors='replace').strip().lower()
-                    if command == 'c':
+                    if command in ('p', 'r') and supervised:
+                        if not camera.request_hold(command == 'p'):
+                            print('手動操作不可', flush=True)
+                    elif command == 'c':
                         result = camera.complete()
                         print('再開要求を送信しました（受付結果待ち）' if result == 'sent'
                               else '再開不可: ' + describe(result), flush=True)

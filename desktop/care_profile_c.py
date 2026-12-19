@@ -18,7 +18,26 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_goal_checkers(nav):
+    require(isinstance(nav, dict), 'Nav2 YAML が不正です')
+    section = nav.get('controller_server')
+    require(isinstance(section, dict), 'controller_server 未設定')
+    controller = section.get('ros__parameters')
+    require(isinstance(controller, dict), 'controller_server の設定が不正です')
+    names = controller.get('goal_checker_plugins')
+    require(isinstance(names, list) and names
+            and all(isinstance(name, str) and name for name in names)
+            and len(set(names)) == len(names),
+            'goal_checker_plugins が空または重複しています')
+    for name in names:
+        config = controller.get(name, {})
+        require(isinstance(config, dict), f'{name} の形式が不正です')
+        plugin = config.get('plugin', controller.get(name + '.plugin'))
+        require(isinstance(plugin, str) and plugin.strip(), f'{name}.plugin が未定義です')
+
+
 def check_inputs(root, lock):
+    check_goal_checkers(load(root / 'params/real/nav2.yaml'))
     for name, expected in (lock['renya_files'] | lock['before']).items():
         require(digest(root / name) == expected, f'未確認のRenyaファイル: {name}')
     require(digest(LOCK.parent / lock['patch']) == lock['patch_sha256'],
