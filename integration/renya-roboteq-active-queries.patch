@@ -1,0 +1,43 @@
+diff --git a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp
+index 1e8bda7..7dfb0a1 100644
+--- a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp
++++ b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp
+@@ -122,6 +122,7 @@ class Roboteq : public rclcpp::Node
+   uint64_t drive_serial_dropped_{};
+   bool drive_stop_seen_{};
+   bool drive_stop_requested_{};
++  bool drive_diagnostics_active_queries_{true};
+   uint64_t drive_cmdvel_count_{};
+   std::chrono::steady_clock::time_point drive_last_cmdvel_{};
+   std::chrono::steady_clock::time_point drive_last_stop_{};
+diff --git a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc
+index dd0bab8..fcadb93 100644
+--- a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc
++++ b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc
+@@ -117,7 +117,7 @@ void Roboteq::publish_drive_diagnostics()
+     const bool observing = drive_diagnostics_pub_->get_subscription_count() > 0 ||
+         drive_serial_rx_pub_->get_subscription_count() > 0 ||
+         drive_serial_tx_pub_->get_subscription_count() > 0;
+-    if (observing && controller.isOpen() &&
++    if (drive_diagnostics_active_queries_ && observing && controller.isOpen() &&
+         (drive_last_query_.time_since_epoch().count() == 0 ||
+          std::chrono::duration<double>(now - drive_last_query_).count() >= 1.0)) {
+         drive_last_query_ = now;
+diff --git a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp
+index 462c6ff..ecee7b0 100644
+--- a/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp
++++ b/src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp
+@@ -58,6 +58,13 @@ namespace Roboteq
+ Roboteq::Roboteq() : Node("roboteq_ros2_driver")
+ // initialize parameters and variables
+ {
++    rcl_interfaces::msg::ParameterDescriptor diagnostic_queries_descriptor;
++    diagnostic_queries_descriptor.description =
++        "Send FF/FS/FM/A serial queries while Roboteq diagnostic topics have subscribers";
++    diagnostic_queries_descriptor.read_only = true;
++    drive_diagnostics_active_queries_ = this->declare_parameter<bool>(
++        "drive_diagnostics_active_queries", true, diagnostic_queries_descriptor);
++
+     pub_odom_tf = this->declare_parameter("pub_odom_tf", true);
+     odom_frame = this->declare_parameter("odom_frame", "odom");
+     base_frame = this->declare_parameter("base_frame", "base_footprint");

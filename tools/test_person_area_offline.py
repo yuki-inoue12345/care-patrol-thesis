@@ -251,6 +251,8 @@ def test_drive_evidence_is_from_current_interruption(world, stop_age, encoder_ag
     run = Run(world)
     follower = run.f
     follower.supervised = True  # exercise the decision only, without a ROS graph
+    follower.nav_status_invalid = False
+    follower.nav_active = {"navigate_to_pose": set(), "navigate_through_poses": set()}
     follower.stop_cutoff = run.c.ns()
     run.advance(.20)
     fields = dict.fromkeys(('measured_right_rpm', 'measured_left_rpm', 'command_linear_x_mps',
@@ -263,6 +265,8 @@ def test_drive_evidence_is_from_current_interruption(world, stop_age, encoder_ag
 
     assert follower._drive_ready(stationary=True)
     assert follower._drive_ready(stationary=True, stopped=True) is hold_current
+    follower.nav_active["navigate_to_pose"].add(b"foreign")
+    assert not follower._drive_ready(stationary=True)
 
 @pytest.mark.parametrize('case',['cancel_rejected','no_terminal','no_odom','resume_rejected','resume_person','resume_timeout','unscoped_native_done','changed_index'])
 def test_fault_retains_lock(world,case):

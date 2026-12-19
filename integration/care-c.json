@@ -1,0 +1,28 @@
+{
+  "renya": "d70f22d1895f967dd472f6b7198049d1ccbf1659",
+  "renya_files": {
+    "bash/activate_koko_env.sh": "06afdc9c22496cd0b172dcfb018af2825b86a4a3ffe32af3529ba3fbc63be0ce",
+    "bash/bash_alias2.sh": "7d5067faa8e947e6632a2ffdbb54ba6a104273426364b6d79c4a332cd034eb56",
+    "bash/startup_bash/nav2_bringup_real.sh": "f11df14a3d09a9c880767be2b2d43014cb5dda3a93aff0fba9806180ce5b0fdf",
+    "other_programs/sirius_launcher/alias_parser.py": "9722af68ac5fd19c012a71e220bd3d242a7ab1fb150d104646c1b7cee0e3ad66",
+    "other_programs/sirius_launcher/robot_config.py": "276a7c0ff5af2909c97c6ee0ef41b6c0ec980b5844651ed74a4488f7e0c36e00",
+    "params/real/nav2.yaml": "e6323365acd2992e9e889bd88a456fe517486180cf658786448631c1946c0807",
+    "params/real/roboteq.yaml": "ce228f6c99f3b38a7d8d961d70667c00effec6a4c704a65b37835f1f040da378",
+    "robot.env": "a9c7f3204098d4d6b4204a4260ddd5a6ee283d0ea74daba87c7d20ea69d2b90e",
+    "src/robotbase_bringup/launch/nav2.launch.py": "e2486a2c6d096ac9076ecde38192101f2fec36acf2023ae9b1fc06f7755301b3",
+    "src/robotbase_bringup/launch/roboteq.launch.py": "d06e03a98c0ab6efcb3daf4af47d47e6b5b1fe0f09abeb4cc72ef1de4f13eae0",
+    "other_programs/sirius_launcher/sirius_launcher.py": "a485c80bb807b07cbc798001d7d91a6c58d870266ab044e6364cfc723f88d755"
+  },
+  "patch": "renya-roboteq-active-queries.patch",
+  "patch_sha256": "41182cf00a65ee0c2513c0eb9546da9ac52eb139eeb581aa141f10d518705fc4",
+  "before": {
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp": "c10161e16ee95d71eb284b75845ac8aa425ccf95d611760f8e6896fdc739abe7",
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc": "0556e7f150ae2ab9d6cabc7f6e8043f7631c38b02a5e8610256e8551f58f3732",
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp": "874151d160e21f1567f6f451f4926764f16469e8a588c4b8cd704de4cd7df1da"
+  },
+  "after": {
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/include/roboteq_ros2_driver/roboteq_ros2_driver.hpp": "c76fe601fde807e03342a0d875d4057addd4f5cdfa9f570e8bd510455f19108e",
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/drive_diagnostics.inc": "ac94b3834c2f93b335a5d4464cc4a55cd81e730b9df058d10157f3661129ca97",
+    "src/roboteq_ros2_jazzy_driver/roboteq_ros2_driver/src/driver_dev.cpp": "6efe495824a5bb7c8e18d7753e7c679e243f0fa5e55dbc1e7fd97bd1723a08ca"
+  }
+}
