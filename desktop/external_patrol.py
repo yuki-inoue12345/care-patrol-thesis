@@ -69,10 +69,20 @@ def worker(mode, out):
     mp = Path(choice['map'])
     require(selection(mp, plan['waypoints'], plan['loop']) == choice, '選択後にファイル変更あり')
     report = live_audit(plan, mp, 5)
+    if mode == 'audit' or report['release_gate'] is True:
+        from site_audit import observe
+        try:
+            observe(report, choice)
+            report['checks']['files_unchanged'] = selection(mp, plan['waypoints'], plan['loop']) == choice
+        except Exception as exc:
+            report['checks']['site_observation'] = False
+            report['site_error'] = str(exc)
     (out/'audit.json').write_text(json.dumps(report, indent=2))
     print('CONNECTION=' + json.dumps(dict(robot=report['checks']['fresh_stationary_diagnostics'],
-                                          nav=report['checks']['lifecycle_active'],
-                                          map=report['checks']['map_parameter_matches'])), flush=True)
+                                          nav=report['checks'].get('all_nav_active', False),
+                                          map=all(report['checks'].get(k) for k in ('map_parameter_matches','waypoint_cells',
+                                                                                   'files_unchanged','active_driver_and_map_files')),
+                                          failed=[k for k,v in report['checks'].items() if not v])), flush=True)
     require(report['release_gate'] is True, '実機承認ゲートが閉じています。監査結果はログに保存しました。')
     validate_report(report)
     root = RELEASE.resolve()
@@ -103,8 +113,10 @@ def worker_cmd(mode, out):
     require(mode == 'audit' or reviewed, '未承認リリース')
     shell = '''set -eo pipefail
 source /opt/ros/jazzy/setup.bash
+source "$1/bash/activate_koko_env.sh"
 source "$1/install/setup.bash"
-export ROS_DOMAIN_ID=54 ROBOTBASE_TF_PREFIX=robot CARE_PATROL_RENYA_V4=1
+[[ "$ROS_DOMAIN_ID" == 54 && "$ROBOTBASE_TF_PREFIX" == robot ]]
+export CARE_PATROL_RENYA_V4=1
 if [[ -n "$2" ]]; then
   source "$2/install/local_setup.bash"
 else
@@ -137,6 +149,9 @@ class ExternalApp:
         self.job = self.choice = self.status = None
         self.blocked = self.audit_ok = self.exiting = False
         self.fields = [tk.StringVar(), tk.StringVar()]
+        self.names = [tk.StringVar(), tk.StringVar()]
+        for field, name in zip(self.fields, self.names):
+            field.trace_add('write', lambda *_, f=field, n=name: n.set(Path(f.get()).name))
         self.loop = tk.BooleanVar()
         self.connection = tk.StringVar(value='ロボット・Nav2・地図　未確認')
         self.motion = tk.StringVar(value='人物検知　未接続')
@@ -148,7 +163,7 @@ class ExternalApp:
         self.options = []
         for i, title in enumerate(('地図', 'Waypoint')):
             ttk.Label(box, text=title).grid(row=i+1, column=0, sticky='w')
-            ttk.Entry(box, textvariable=self.fields[i], state='readonly', width=46).grid(row=i+1, column=1, sticky='ew')
+            ttk.Entry(box, textvariable=self.names[i], state='readonly', width=46).grid(row=i+1, column=1, sticky='ew')
             btn = ttk.Button(box, text='選択', command=lambda i=i: self.pick(i))
             btn.grid(row=i+1, column=2, pady=6)
             self.options.append(btn)
@@ -166,9 +181,12 @@ class ExternalApp:
             button.grid(row=5+i//3, column=i%3, padx=3, pady=4, sticky='ew')
             self.buttons[key] = button
         ttk.Label(box, textvariable=self.note, wraplength=550).grid(row=7, columnspan=3, sticky='w', pady=12)
+        self.detail = tk.StringVar()
+        ttk.Label(box, textvariable=self.detail, wraplength=550).grid(row=8, columnspan=3, sticky='w')
         self.tick()
 
     def invalidate(self):
+        self.detail.set('')
         self.choice = None
         self.connection.set('ロボット・Nav2・地図　再確認が必要です')
         self.note.set('地図と経路を選んで接続確認を行ってください。')
@@ -204,6 +222,7 @@ class ExternalApp:
             self.run = RunState()
             self.status = None
             self.audit_ok = self.exiting = False
+            self.detail.set('')
             self.connection.set('ロボット・Nav2　監査中')
             self.note.set('監査実行中。独立停止手段を維持してください。')
             self.job = Session(mode, worker_cmd(mode, out), out/'session.log', self.events)
@@ -268,6 +287,8 @@ class ExternalApp:
             self.run.line(line)
             if line.startswith('CONNECTION='):
                 data = json.loads(line.split('=',1)[1])
+                self.detail.set('未確認・不一致　'+' / '.join(data['failed']) if data.get('failed')
+                                else '非走行接続の観測項目一致。走行許可は別途必要です。')
                 self.connection.set('監査時　' + '　'.join(label + (' 正常' if data[k] else ' 未確認')
                                     for k,label in [('robot','駆動診断'),('nav','Nav2'),('map','地図')]))
             elif line == 'AUDIT_OK':

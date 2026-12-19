@@ -42,7 +42,8 @@
     ],
     "plugin": "nav2_controller::SimpleGoalChecker",
     "calibration_verified": false,
-    "legacy_trial_wheel_circumference": 0.6283
+    "legacy_trial_wheel_circumference": 0.6283,
+    "driver_binary": "e4c1c83c5be349f0f2535b4bccce7550e5cc586d97f5015b0c810848ff60e33a"
   },
   "preview_ui_sha256": "122cb81e5772bb846b494ee121f0cb3d626bf1885a2e98e049f0b3460b921d3c"
 }
