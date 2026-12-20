@@ -9,7 +9,7 @@ case "$1" in
   launcher)
     source "$root/bash/activate_koko_env.sh"
     cd "$root"
-    exec /usr/bin/python3 -B "$here/site_launcher.py" ;;
+    exec /usr/bin/python3 -B "$here/normal_launcher.py" ;;
   patrol) exec /usr/bin/python3 -B "$here/care_patrol_app.py" --external-base ;;
   *) exit 2 ;;
 esac

@@ -34,13 +34,17 @@ def verify_site(root, overlay, profile):
     commands = additions(root, overlay, profile)
     report = json.loads((profile/'review.json').read_text())
     require(report['source'] == 'nuc' and report['calibration_verified'] is False, 'NUC非走行用設定が必要です')
+    verify_install(root, overlay, lock)
+    return commands
+
+
+def verify_install(root, overlay, lock):
     for name in ('roboteq', 'nav2'):
         rel = f'robotbase_bringup/launch/{name}.launch.py'
         path = root/'install/robotbase_bringup/share'/rel
         require(digest(path) == lock['renya_files']['src/'+rel], f'インストール済み {name} 不一致')
     require(digest(overlay/BIN) == lock['nuc']['driver_binary'], '介護用Roboteq実行物不一致')
     require((overlay/'local_setup.bash').is_file(), '介護用overlayなし')
-    return commands
 
 
 def map_list(root):
@@ -147,13 +151,21 @@ def conflict(nodes, pubs, base, nav):
     return issues
 
 
-def local_check(owned):
+def graph_snapshot(node, base, nav):
+    nodes = [ns.rstrip('/')+'/'+n for n, ns in node.get_node_names_and_namespaces()]
+    pubs = {t:[p.node_namespace.rstrip('/')+'/'+p.node_name for p in node.get_publishers_info_by_topic(t)]
+                for t in (*STOP_TOPICS, *NAV_OUTPUTS, '/cmd_vel','/odom','/roboteq/drive_diagnostics',
+                          *['/'+a+'/_action/status' for a in ACTIONS])}
+    return nodes, conflict(nodes, pubs, base, nav)
+
+
+def local_check(owned=None):
     targets = {'roboteq_ros2_driver','twist_mux','waypoint_follow','care_patrol_follower',
                'robot_launcher.py','sirius_launcher.py','robotbase_keyop_v2',
                'imu.launch.py','velodyne.launch.py','urg_node2_ether.launch.py',
                'sensor_fusion.launch.py','twist_mux.launch.py','bt_navigator','controller_server','nav2.launch.py',
                'roboteq.launch.py','nav2_bringup_real.sh','navigation_slam.launch.py'}
-    groups = {p.pid for p in owned.children.values()}
+    groups = {p.pid for p in owned.children.values()} if owned else set()
     for proc in psutil.process_iter(['cmdline']):
         if not any(os.path.basename(a) in targets for a in proc.info['cmdline'] or []):
             continue
@@ -252,11 +264,8 @@ def supervise(node, out, profile, owned):
         next_check = now+.4
         owned.check()
         local_check(owned)
-        nodes = [ns.rstrip('/')+'/'+n for n, ns in node.get_node_names_and_namespaces()]
-        pubs = {t:[p.node_namespace.rstrip('/')+'/'+p.node_name for p in node.get_publishers_info_by_topic(t)]
-                for t in (*STOP_TOPICS, *NAV_OUTPUTS, '/cmd_vel','/odom','/roboteq/drive_diagnostics',
-                          *['/'+a+'/_action/status' for a in ACTIONS])}
-        bad = blocked + conflict(nodes, pubs, base, nav)
+        nodes, issues = graph_snapshot(node, base, nav)
+        bad = blocked + issues
         require(not bad, 'ROS競合 '+str(bad))
         if not base and now-start < 3:
             continue

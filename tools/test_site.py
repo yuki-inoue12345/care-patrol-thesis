@@ -260,3 +260,107 @@ echo SITE CLOSED''')
         assert not window.failure and window.closed
     finally:
         window.close()
+
+
+def test_normal_settings_are_read_only(installed, tmp_path):
+    import normal_launcher as normal
+    root, overlay, _ = installed
+    original = (root/'params/real/nav2.yaml').read_bytes()
+    path = normal.driver_file(root, overlay, tmp_path/'normal')
+    driver, nav = normal.inputs(root, overlay)
+    expected = driver['roboteq_ros2_driver']['ros__parameters']
+    passive = ui.yaml.safe_load(path.read_text())['roboteq_ros2_driver']['ros__parameters']
+    assert passive == dict(expected, drive_diagnostics_active_queries=False)
+    assert list(path.parent.iterdir()) == [path]
+    assert (root/'params/real/nav2.yaml').read_bytes() == original
+    follow = nav['controller_server']['ros__parameters']['FollowPath']
+    report = dict(driver=passive,controller={'FollowPath.'+k:v for k,v in follow.items()},
+                  smoother=nav['velocity_smoother']['ros__parameters'])
+    assert site_audit.matches_normal(report, driver, nav)
+    report['controller']['FollowPath.vx_max'] = .15
+    assert not site_audit.matches_normal(report, driver, nav)
+    assert not ui.NORMAL_SPEED_REVIEWED and not ui.APPROVED
+
+
+def test_original_launcher_commands(installed, tmp_path, monkeypatch):
+    pytest.importorskip("PySide6")
+    import normal_launcher as normal
+    from PySide6.QtWidgets import QApplication
+    root, overlay, _ = installed
+    path = normal.driver_file(root,overlay,tmp_path/'normal')
+    monkeypatch.setattr(normal,'OVERLAY',overlay)
+    sys.path.insert(0,str(Path(os.environ['CARE_RENYA'])/'other_programs/sirius_launcher'))
+    import sirius_launcher as original
+    monkeypatch.setattr(original,'ProcessManager',lambda *a:NS(load_pid=lambda *_:None,is_running=lambda:False,
+                        launch=lambda:pytest.fail('no real launch')))
+    app = QApplication.instance() or QApplication([])
+    window = normal.adapt(original.RobotLauncher,path)()
+    try:
+        aliases, _ = original.parse_bash_aliases(str(original.ALIAS_FILE))
+        old = {k:c for group in aliases.values() for k,c,_ in group}
+        for k in (*normal.BASE[1:], *normal.EXTRA):
+            assert window.button_map[k].command == old[k]
+        assert rt.NAV not in window.button_map
+        assert not window.button_map['koko_waypoint_follow'].isEnabled()
+        cmd = window.button_map[normal.BASE[0]].command
+        assert str(path) in cmd and 'local_setup.bash' in cmd
+        monkeypatch.setattr(window,'confirm',lambda nav:False)
+        window.button_map['koko_nav2_real'].launch_btn.click()
+        window.launch_preset('実機基本',list(normal.BASE))
+        calls = []
+        monkeypatch.setattr(window,'confirm',lambda nav:True)
+        monkeypatch.setattr(original.RobotLauncher,'launch_preset',lambda self,name,items:calls.append(items))
+        window.launch_preset('実機基本',list(normal.BASE))
+        assert calls == [list(normal.BASE)]
+    finally:
+        window.close()
+
+
+def test_normal_nav_evidence(tmp_path, monkeypatch):
+    mp = tmp_path/'map.yaml'
+    mp.touch()
+    choice = dict(map=str(mp), image=str(mp))
+    args = ['map:='+str(mp)]
+    proc = NS(pid=2, environ=lambda:dict(ROBOTBASE_PARAMS_DIR=str(rt.ROOT/'params')),
+              cmdline=lambda:args,create_time=lambda:mp.stat().st_ctime+1)
+    monkeypatch.setattr(site_audit, 'launch_process',lambda _:proc)
+    monkeypatch.setattr(site_audit, 'actual_driver',lambda *_:1)
+    monkeypatch.setattr(site_audit, 'inputs',lambda *_:({},{}))
+    monkeypatch.setattr(site_audit, 'matches_normal',lambda *_:True)
+    report = dict(site={},checks={})
+    assert site_audit.normal_evidence(report,choice)
+    args.append('params_file:=other')
+    assert not site_audit.normal_evidence(report,choice)
+    args[:] = ['map:=other']
+    assert not site_audit.normal_evidence(report,choice)
+
+
+def test_passive_only_shell(installed,tmp_path,monkeypatch):
+    import subprocess
+    import normal_launcher as normal
+    root,overlay,_ = installed
+    monkeypatch.setattr(normal,'ROOT',root)
+    sys.path.insert(0,str(Path(os.environ['CARE_RENYA'])/'other_programs/sirius_launcher'))
+    from alias_parser import parse_bash_aliases
+    aliases,_ = parse_bash_aliases(str(root/'bash/bash_alias2.sh'))
+    cmd = next(c for group in aliases.values() for k,c,_ in group if k == normal.BASE[0])
+    path = normal.driver_file(root,overlay,tmp_path/'normal')
+    shell = normal.passive_command(cmd,overlay,path)
+    stub = tmp_path/'ros2'
+    stub.write_text("""#!/bin/bash
+case "$1 $3" in
+  'pkg robotbase_bringup') echo "$PWD/install/$3";;
+  'pkg roboteq_ros2_driver') test "$TEST_OVERLAY" = 1 && echo "$TEST_INSTALL/$3";;
+  'launch roboteq.launch.py') echo "$@" > "$HOME/call";;
+  *) exit 2;;
+esac
+""")
+    stub.chmod(0o755)
+    env = dict(HOME=str(tmp_path),PATH=str(tmp_path)+':/usr/bin:/bin',TEST_INSTALL=str(overlay))
+    subprocess.run(['bash','-c',shell],env=env,check=True,timeout=4)
+    call = tmp_path/'call'
+    assert 'params_file:='+str(path) in call.read_text()
+    call.unlink()
+    path.write_text('changed')
+    assert subprocess.run(['bash','-c',shell],env=env,timeout=4).returncode != 0
+    assert not call.exists()

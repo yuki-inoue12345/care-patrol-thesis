@@ -1,6 +1,6 @@
 # 卒研デスクトップアプリ（Git管理候補）
 
-構成Cの非走行接続とアイコン登録は [NUC接続手順](../docs/site_c.md) を参照。以下は旧版の記録。
+構成Cの非走行接続とアイコン登録は [通常基盤の利用方針とNUC接続手順](../docs/normal_patrol.md) を参照。以下は旧版の記録。
 
 - 開発PC → 専用ブランチ → GitHub → NUCの独立checkout。NUCでの直接編集は禁止。
 - 通常のLauncher2、Renya、V8、通常設定は変更しない。

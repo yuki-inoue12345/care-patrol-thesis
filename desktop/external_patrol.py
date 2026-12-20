@@ -14,10 +14,12 @@ import yaml
 
 from care_patrol_app import Session, RunState, LABELS, STATE, RENYA, HASHES, LAUNCHER
 from launcher.check_autonomy import route_plan, live_audit
-from launcher.start_review import commands, digest, require, supervise, validate_report, verify_file
+from launcher.start_review import commands, digest, require, supervise, verify_file
 
 # Only a separate site review may pin a release manifest. No GUI self-enrolment.
 APPROVED = frozenset()
+# A trial release, even if registered later, cannot authorize normal-speed motion.
+NORMAL_SPEED_REVIEWED = False
 RELEASE = Path.home()/'.local/share/care_patrol/release'
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -41,8 +43,12 @@ def release_files(choice, root):
     cfg = json.loads(manifest.read_text())
     require(isinstance(cfg['review_record'], str) and cfg['review_record'].strip(), '承認記録がありません')
     plan = choice['plan']
-    require(cfg.get('scope') == ('care_c_loop' if plan['loop'] else 'care_c_single'),
+    require(cfg.get('scope') == ('renya_normal_loop' if plan['loop'] else 'renya_normal_single'),
             '初期試験や旧リリースの承認は流用できません')
+    require(cfg.get('normal_speed_stop_verified') is True and cfg.get('calibration_verified') is True,
+            '通常設定での停止性能・車輪校正の承認記録がありません')
+    for key in ('roboteq', 'nav2'):
+        verify_file(RENYA/'params/real'/(key+'.yaml'), cfg['sha256'][key])
     p = cfg['plan']
     require(type(p['loop']) is bool and p['loop'] is plan['loop'] and
             p['mode'] == 'to_pose' and p['start_index'] == 1 and p['switch_distance'] == 1.
@@ -84,7 +90,10 @@ def worker(mode, out):
                                                                                    'files_unchanged','active_driver_and_map_files')),
                                           failed=[k for k,v in report['checks'].items() if not v])), flush=True)
     require(report['release_gate'] is True, '実機承認ゲートが閉じています。監査結果はログに保存しました。')
-    validate_report(report)
+    require(NORMAL_SPEED_REVIEWED is True, '通常設定での停止性能・校正が未承認です')
+    require(report['checks'].get('matches_renya_settings') is True and
+            report['checks'].get('active_driver_and_map_files') is True and
+            all(value is True for value in report['checks'].values()), '通常設定の接続監査未完了')
     root = RELEASE.resolve()
     cfg, paths = release_files(choice, root)
     from care_patrol.thesis_follower import SUPERVISED_RELEASE_REVIEWED, reviewed_parent
@@ -93,7 +102,6 @@ def worker(mode, out):
         path = Path(importlib.util.find_spec('care_patrol.' + key).origin).resolve()
         require(path.is_relative_to(root/'install'), 'インストール元不一致')
         verify_file(path, cfg['sha256'][key])
-    validate_report(report, cfg['approved_max_yaw_rad_s'])
     require(Path(cfg['camera_device']).is_char_device(), 'カメラ未接続')
     require(selection(mp, plan['waypoints'], plan['loop']) == choice, '監査中に地図または経路が変更されました')
     if mode == 'audit':
@@ -109,7 +117,7 @@ def worker(mode, out):
 def worker_cmd(mode, out):
     # Unapproved installs never get sourced. A source audit can still show diagnostics.
     manifest = RELEASE/'release.json'
-    reviewed = manifest.is_file() and digest(manifest) in APPROVED
+    reviewed = NORMAL_SPEED_REVIEWED and manifest.is_file() and digest(manifest) in APPROVED
     require(mode == 'audit' or reviewed, '未承認リリース')
     shell = '''set -eo pipefail
 source /opt/ros/jazzy/setup.bash
@@ -155,7 +163,7 @@ class ExternalApp:
         self.loop = tk.BooleanVar()
         self.connection = tk.StringVar(value='ロボット・Nav2・地図　未確認')
         self.motion = tk.StringVar(value='人物検知　未接続')
-        self.note = tk.StringVar(value='Launcher2で介護用基盤を起動し、RVizで自己位置を確認してください。')
+        self.note = tk.StringVar(value='Launcher2の受動診断・通常Nav2を使用。走行未承認。RVizで自己位置を確認してください。')
         box = ttk.Frame(root, padding=20)
         box.pack(fill='both', expand=True)
         box.columnconfigure(1, weight=1)
@@ -209,7 +217,7 @@ class ExternalApp:
             self.choice = None
             text = ('独立駆動遮断・外部Goal停止・他操作禁止を確認しましたか？'
                     if mode == 'audit' else
-                    '責任者が経路・地図・自己位置・低速・独立停止と現場の走行許可を確認し、'
+                    '責任者が経路・地図・自己位置・通常設定での停止性能・独立停止と現場の走行許可を確認し、'
                     '監査中の駆動遮断・外部Goal停止を維持しますか？')
             if not messagebox.askyesno('接続確認' if mode == 'audit' else '巡回開始',
                     f"{choice['plan']['count']}地点　" + ('連続巡回' if self.loop.get() else '1周') + '\n' + text,

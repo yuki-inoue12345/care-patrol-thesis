@@ -8,10 +8,13 @@ import time
 import yaml
 
 import psutil
-from site_runtime import (STATE, OVERLAY, DRIVER, NAV, NAV_NODES, query, actual_driver, check_limits, params, verify_env)
+from site_runtime import (STATE, OVERLAY, DRIVER, NAV, NAV_NODES, query, actual_driver, params,
+                          verify_env, graph_snapshot, ROOT)
+from normal_launcher import inputs, launch_process
 
 
 def current_session(choice):
+    """Legacy isolated low-speed trial evidence only."""
     for path in sorted(STATE.glob('*/runtime.json'),reverse=True):
         if (path.parent/'ended').exists():
             continue
@@ -56,6 +59,31 @@ def route_grid(choice, grid):
     return match, bad
 
 
+def matches_normal(report, driver, nav):
+    wheel = driver['roboteq_ros2_driver']['ros__parameters']['wheel_circumference']
+    follow = nav['controller_server']['ros__parameters']['FollowPath']
+    smoother = nav['velocity_smoother']['ros__parameters']
+    return (report['driver'].get('drive_diagnostics_active_queries') is False
+            and report['driver'].get('wheel_circumference') == wheel
+            and all(report['controller'].get('FollowPath.'+k) == follow[k]
+                    for k in ('vx_min','vx_max','wz_max'))
+            and all(report['smoother'].get(k) == smoother[k] for k in ('max_velocity','min_velocity')))
+
+
+def normal_evidence(report, choice):
+    driver, nav = inputs(ROOT, OVERLAY)
+    report['checks']['matches_renya_settings'] = matches_normal(report, driver, nav)
+    pid = actual_driver(launch_process('roboteq.launch.py'), OVERLAY)
+    proc = launch_process('nav2.launch.py')
+    report['site'].update(driver_pid=pid, nav_pid=proc.pid, params=proc.environ().get('ROBOTBASE_PARAMS_DIR'))
+    args = proc.cmdline()
+    # Launcher2 owns the map choice. Reject an override and files edited since launch.
+    return (report['site']['params'] == str(ROOT/'params')
+            and not any('params_file:=' in a for a in args)
+            and [a for a in args if a.startswith('map:=')] == ['map:='+choice['map']]
+            and all(Path(choice[k]).stat().st_ctime < proc.create_time() for k in ('map','image')))
+
+
 def observe(report, choice):
     import rclpy
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
@@ -65,7 +93,6 @@ def observe(report, choice):
     from tf2_msgs.msg import TFMessage
     verify_env(os.environ)
     checks = report['checks']
-    checks['passive_and_low_speed'] = check_limits(report['driver'],report['controller'],report['smoother'])
     report['site'] = site = dict(domain=os.environ['ROS_DOMAIN_ID'], prefix=os.environ['ROBOTBASE_TF_PREFIX'])
     stamps, grids = {}, []
     edges = [('map','robot/odom'), ('robot/odom','robot/base_footprint')]
@@ -87,6 +114,8 @@ def observe(report, choice):
         node = rclpy.create_node('care_site_audit', enable_rosout=False, start_parameter_services=False)
         try:
             node.create_subscription(LaserScan,'/scan3',scan,qos_profile_sensor_data)
+            node.create_subscription(LaserScan,'/hokuyo_scan',lambda m:
+                record('/hokuyo_scan',m.header) if len(m.ranges) else None,qos_profile_sensor_data)
             node.create_subscription(TFMessage,'/tf',tf,qos_profile_sensor_data)
             node.create_subscription(OccupancyGrid,'/map',lambda m: grids.append(m),
                                      QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -102,9 +131,11 @@ def observe(report, choice):
             end = time.monotonic()+5
             while time.monotonic() < end:
                 rclpy.spin_once(node,timeout_sec=.1)
+            _, site['conflicts'] = graph_snapshot(node, True, True)
+            checks['no_site_conflicts'] = not site['conflicts']
             now = node.get_clock().now().nanoseconds*1e-9
             site['samples'] = {k:dict(count=len(v),age=now-max(v)) for k,v in stamps.items()}
-            for k in ['/scan3', *['->'.join(e) for e in edges]]:
+            for k in ['/scan3','/hokuyo_scan', *['->'.join(e) for e in edges]]:
                 rows = stamps.get(k,set())
                 checks[k] = len(rows) >= 2 and -1.5 <= now-max(rows) <= 1.5
             match, bad = route_grid(choice, grids[-1]) if grids else (False, [])
@@ -115,5 +146,4 @@ def observe(report, choice):
             node.destroy_node()
     finally:
         rclpy.try_shutdown()
-    site['runtime'] = current_session(choice)
-    checks['active_driver_and_map_files'] = bool(site['runtime'])
+    checks['active_driver_and_map_files'] = normal_evidence(report, choice)
