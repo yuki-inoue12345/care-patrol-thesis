@@ -1,0 +1,16 @@
+__pycache__/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+*.avi
+*.mcap
+*.db3
+*.pt
+*.gguf
+*.csv
+*.json*
+*.log
+*.wav
+.env
