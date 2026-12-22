@@ -20,7 +20,7 @@ def devices():
 
 
 class Camera:
-    def __init__(self, device, clock):
+    def __init__(self, device, clock, size=(640, 480), fps=15, configure=None):
         if device not in devices():
             raise ValueError("C920未接続。接続後に再起動してください")
         self.guard = open("/tmp/care_patrol_c920.lock", "a")
@@ -41,14 +41,19 @@ class Camera:
         try:
             if not self.cap.isOpened():
                 raise RuntimeError("C920を開けません。使用中または権限不足")
-            for k, x in [("FRAME_WIDTH", 640), ("FRAME_HEIGHT", 480), ("FPS", 15)]:
+            self.shape = size[::-1]
+            if configure:
+                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            for k, x in [("FRAME_WIDTH", size[0]), ("FRAME_HEIGHT", size[1]), ("FPS", fps)]:
                 self.cap.set(getattr(cv2, "CAP_PROP_" + k), x)
+            if configure:
+                configure()
             for _ in range(10):
                 ok, img = self.cap.read()
                 if not ok:
                     raise RuntimeError("C920受信失敗。使用中または切断")
-            if img.shape[:2] != (480, 640):
-                raise RuntimeError("640×480を取得できません")
+            if img.shape[:2] != self.shape:
+                raise RuntimeError("指定の解像度を取得できません")
             props = {}
             for k in (
                 "FRAME_WIDTH",
@@ -69,7 +74,7 @@ class Camera:
             self.config = dict(
                 device=device,
                 backend="V4L2",
-                requested=[640, 480, 15],
+                requested=[*size, fps],
                 readback=props,
                 timestamp="software after read; read_ms is blocking time, not exposure latency",
                 controls="OpenCV reported, zero may mean unsupported",
@@ -91,7 +96,7 @@ class Camera:
                 mono = time.monotonic_ns()
                 wall = time.time_ns()
                 ros = self.clock.now().nanoseconds
-                if not ok or img.shape[:2] != (480, 640):
+                if not ok or img.shape[:2] != self.shape:
                     raise OSError("C920切断または解像度変更")
                 with self.cv:
                     self.sequence += 1

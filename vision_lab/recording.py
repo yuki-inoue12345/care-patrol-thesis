@@ -235,7 +235,7 @@ def record(folder, rows, camera, sensors, stop, progress, video_only=False):
             raise InterruptedError("開始前中止")
         fps = camera.fps
         writer = cv2.VideoWriter(
-            str(folder / "video.avi"), cv2.VideoWriter_fourcc(*"MJPG"), fps, (640, 480)
+            str(folder / "video.avi"), cv2.VideoWriter_fourcc(*"MJPG"), fps, tuple(camera.config.get("requested", [640, 480])[:2])
         )
         if not writer.isOpened():
             raise OSError("MJPEG録画を開始できません")

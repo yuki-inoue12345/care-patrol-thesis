@@ -15,6 +15,9 @@ assert shutil.which("fuser"), "fuser (psmisc) required"
 assert "sqlite3" in bag.get_registered_writers(), "rosbag2 sqlite3 required"
 print(sys.executable, sys.version.split()[0], "OpenCV", cv2.__version__, "C920", recorder.devices())
 '; then
+        if [ "${CARE_DARK_ROOM:-}" = 1 ]; then
+            exec "$py" -B -m vision_lab.dark_gui "$@"
+        fi
         if [ "${1:-}" = "--check" ]; then exit 0; fi
         exec "$py" -B -m vision_lab.recorder
     fi
