@@ -468,3 +468,167 @@ def test_queue_write_failure(tmp_path, monkeypatch):
     s.begin(tmp_path)
     s.end()
     assert s.failure and not s.drained and s.written == 0 and not s.thread.is_alive()
+
+
+def test_operator_guide():
+    assert g.guide("準備 3m 直立  残り10秒", "姿勢・距離") == (
+        "準備中",
+        "3m地点へ移動してください",
+        "10",
+    )
+    assert g.guide("開始 3m 直立  残り8秒", "姿勢・距離") == (
+        "撮影中",
+        "直立姿勢で静止してください",
+        "8",
+    )
+    assert g.guide("● 発話中　4秒　大丈夫です", "音声") == ("発話中", "大丈夫です", "4")
+    assert g.guide("■ 無言　残り5秒", "音声")[0] == "無言・準備"
+
+
+def test_operator_navigation(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "devices", lambda: [])
+    monkeypatch.setattr(g, "sources", lambda: {})
+    root = g.tk.Tk()
+    root.withdraw()
+    a = g.App(root, mock_sensors(), p.Book(tmp_path))
+    try:
+        for m in p.MODES:
+            a.choose()
+            a.switch(m)
+            assert a.page is None and all(t["mode"] == m for t in a.visible.values())
+        a.lights.current(2)
+        a.filter_light(None)
+        assert a.light_label.get() == "消灯・LEDなし" and len(a.visible) == 1
+        a.details()
+        assert a.page and a.path.get() == str(tmp_path)
+        a.back()
+        a.switch("音声")
+        assert a.light.get() == "すべて" and a.preview_btn["text"] == "20秒音声試験"
+    finally:
+        a.close()
+        root.mainloop()
+
+
+def test_blackout_and_interrupt(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "devices", lambda: [])
+    monkeypatch.setattr(g, "sources", lambda: {})
+    root = g.tk.Tk()
+    root.withdraw()
+    a = g.App(root, mock_sensors(), p.Book(tmp_path))
+    try:
+        a.display.set("画面暗転")
+        a.busy = True
+        a.show_stage(a.selected())
+        a.draw("撮影中", "静止", "8")
+        assert a.overlay["bg"] == "black" and not a.abort.winfo_manager()
+        a.escape(None)
+        assert a.abort.winfo_manager() == "place" and a.stage_display == "低輝度"
+        assert not a.thumb.winfo_manager()
+        a.space(None)
+        assert a.stop.is_set()
+        a.busy = False
+        a.after_stage = None
+        a.completed(dict(errors=["failure"], warnings=[]))
+        assert a.phase_title["text"] == "エラー"
+        a.dismiss()
+        assert a.overlay is None
+    finally:
+        a.busy = False
+        a.close()
+        root.mainloop()
+
+
+def test_preview_release_before_start(tmp_path, monkeypatch):
+    from vision_lab import dark_view
+
+    log = []
+    monkeypatch.setattr(g, "devices", lambda: ["mock"])
+    monkeypatch.setattr(g, "sources", lambda: {})
+    monkeypatch.setattr(
+        dark_view,
+        "Camera",
+        lambda *_: SimpleNamespace(
+            close=lambda: log.append("closed"), thread=SimpleNamespace(is_alive=lambda: False)
+        ),
+    )
+    monkeypatch.setattr(g.messagebox, "askyesno", lambda *_a, **_k: log.append("confirm") or False)
+    root = g.tk.Tk()
+    root.withdraw()
+    a = g.App(root, mock_sensors(), p.Book(tmp_path))
+    try:
+        a.toggle_preview()
+        a.start()
+        assert log == ["closed", "confirm"] and a.live is None
+        a.toggle_preview()
+        a.live.thread.is_alive = lambda: True
+        with pytest.raises(RuntimeError):
+            a.start()
+        assert not a.busy and log.count("confirm") == 1
+    finally:
+        a.close()
+        root.mainloop()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_blackout_recording_and_preview_return(tmp_path, monkeypatch, interrupt):
+    from vision_lab import dark_view
+
+    lifecycle, sounds = [], []
+
+    class ExclusiveCamera(Camera):
+        def __init__(self, *args):
+            assert not lifecycle or lifecycle[-1] == "close"
+            lifecycle.append("open")
+            self.thread = SimpleNamespace(is_alive=lambda: False)
+
+        def preview(self):
+            return None, 0
+
+        def next(self, seq):
+            time.sleep(0.025)
+            return super().next(seq)
+
+        def close(self):
+            lifecycle.append("close")
+
+    monkeypatch.setattr(g, "devices", lambda: ["mock"])
+    monkeypatch.setattr(g, "sources", lambda: {})
+    monkeypatch.setattr(g, "beep", lambda _, n: sounds.append(n))
+    monkeypatch.setattr(g.messagebox, "askyesno", lambda *_a, **_k: True)
+    monkeypatch.setattr(c, "wait", lambda *_: None)
+    monkeypatch.setattr(c, "Camera", ExclusiveCamera)
+    monkeypatch.setattr(dark_view, "Camera", ExclusiveCamera)
+    root = g.tk.Tk()
+    root.withdraw()
+    a = g.App(root, mock_sensors(), p.Book(tmp_path))
+    try:
+        a.switch("姿勢・距離")
+        a.configure(dict(camera_only=True, prep=1, hold=3, dist="3"))
+        a.display.set("画面暗転")
+        a.toggle_preview()
+        assert a.space(None) is None and not a.stop.is_set()
+        a.start()
+        deadline = time.monotonic() + 8
+        remaining = set()
+        while a.busy and time.monotonic() < deadline:
+            root.update()
+            assert a.overlay["bg"] == "black" and a.live is None
+            if a.last_guide[0] == "撮影中":
+                remaining.add(a.last_guide[2])
+                if interrupt and len(remaining) >= 2 and not a.stop.is_set():
+                    assert a.space(None) == "break"
+            time.sleep(0.01)
+        assert not a.busy and len(remaining) >= 2
+        assert sounds == [1, 2, 3]
+        assert lifecycle == ["open", "close", "open", "close"]
+        saved = json.loads((a.last / "quality_check.json").read_text())
+        assert saved["interrupted"] is interrupt
+        assert saved["video"]["decoded"] > 1 and saved["video"]["ok"]
+        assert saved["complete"] is not interrupt
+        a.reveal()
+        assert a.live is None
+        a.dismiss()
+        assert a.live and lifecycle[-1] == "open"
+    finally:
+        a.close()
+        root.mainloop()

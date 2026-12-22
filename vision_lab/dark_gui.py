@@ -6,10 +6,11 @@ from tkinter import ttk, messagebox
 import rclpy
 from rclpy.signals import SignalHandlerOptions
 from . import recording as rec
-from .recorder import beep, image, review
+from .recorder import beep, review
+from .dark_view import OperatorView, guide, light_name, SOURCES, DISPLAY
 from .record_camera import devices
-from .dark_devices import BufferedSensors, sources, snapshot, TYPES, already_auto
-from .dark_plan import Book, DEFAULT, MODES, LIGHT, FIELDS, plan, allocate, estimate, speech_test
+from .dark_devices import BufferedSensors, sources, snapshot, already_auto
+from .dark_plan import Book, DEFAULT, LIGHT, FIELDS, plan, allocate, estimate, speech_test
 from .dark_capture import capture
 
 
@@ -25,7 +26,7 @@ def form(parent, title, fields, initial, save):
     win = tk.Toplevel(parent)
     win.title(title)
     win.transient(parent)
-    win.grab_set()
+    win.bind("<Map>", lambda event: event.widget.grab_set() if event.widget is win else None)
     data = {}
     for i, (k, label) in enumerate(fields.items()):
         v = initial.get(k, "")
@@ -54,7 +55,7 @@ def form(parent, title, fields, initial, save):
     ttk.Button(win, text="保存", command=commit).grid(row=len(fields), column=1, pady=7)
 
 
-class App:
+class App(OperatorView):
     def __init__(self, root, sensors, book):
         self.root = root
         self.s = sensors
@@ -71,117 +72,11 @@ class App:
         self.state = tk.StringVar(value="実測距離、照明、駆動隔離を確認してください")
         self.info = tk.StringVar()
         self.stats = tk.StringVar()
-        self.mode = tk.StringVar(value="すべて")
+        self.mode = tk.StringVar(value="姿勢・距離")
         self.light = tk.StringVar(value="すべて")
         self.dev = tk.StringVar()
         self.mic = tk.StringVar()
-        self.locked = []
-
-        def bar():
-            b = ttk.Frame(root)
-            b.pack(fill="x", padx=6, pady=3)
-            return b
-
-        def button(b, name, cmd):
-            v = ttk.Button(b, text=name, command=lambda: self.guard(cmd))
-            v.pack(side="left", padx=2)
-            self.locked.append(v)
-            return v
-
-        def box(b, var, width):
-            w = ttk.Combobox(b, width=width, textvariable=var, state="readonly")
-            w.pack(side="left", padx=4)
-            self.locked.append(w)
-            return w
-
-        top = bar()
-        self.modes = box(top, self.mode, 14)
-        self.modes["values"] = ["すべて"] + MODES
-        self.lights = box(top, self.light, 10)
-        for b in (self.modes, self.lights):
-            b.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        for title, cmd in [
-            ("距離・秒数", self.timing),
-            ("照明", self.lighting),
-            ("服装登録", self.clothing),
-            ("撮り方", self.options),
-            ("設定比較", self.profile),
-            ("新規セッション", self.new),
-        ]:
-            button(top, title, cmd)
-        row = bar()
-        ttk.Label(row, text="C920").pack(side="left")
-        self.cameras = box(row, self.dev, 14)
-        ttk.Label(row, text="マイク").pack(side="left")
-        self.mics = box(row, self.mic, 38)
-        button(row, "再検索", self.scan)
-        button(row, "音確認", lambda: beep(root, 2))
-        button(row, "機器一覧", self.inspect)
-        button(row, "20秒音声試験", lambda: self.start("speech"))
-        self.equip = tk.StringVar(value=book.cfg["equipment"])
-        row = bar()
-        for text, var, width in [
-            ("実際の起動機器", self.equip, 28),
-            ("今回のメモ・方向・前端距離など", self.note, 36),
-        ]:
-            ttk.Label(row, text=text).pack(side="left")
-            e = ttk.Entry(row, textvariable=var, width=width)
-            e.pack(side="left")
-            self.locked.append(e)
-        self.banner = ttk.Label(
-            root,
-            textvariable=self.state,
-            font=("", 16, "bold"),
-            foreground="#075567",
-            wraplength=940,
-        )
-        self.banner.pack(anchor="w", padx=8)
-        ttk.Label(root, textvariable=self.info, wraplength=990).pack(anchor="w", padx=8)
-        row = bar()
-        for title, cmd in [
-            ("10秒テスト", lambda: self.start(True)),
-            ("選択を開始", self.start),
-            ("スキップ", lambda: self.mark("スキップ")),
-            ("再撮影指定", lambda: self.mark("再撮影必要")),
-            ("結果", self.result),
-            ("実区間編集", self.edit),
-            ("保存先を開く", self.open),
-        ]:
-            button(row, title, cmd)
-        ttk.Button(row, text="中断・保存", command=self.stop.set).pack(side="right")
-        ttk.Label(root, textvariable=self.stats, wraplength=980).pack(anchor="w", padx=8)
-        middle = ttk.Frame(root)
-        middle.pack(fill="both", expand=True)
-        self.pic = ttk.Label(middle)
-        self.pic.pack(side="right")
-        self.tree = ttk.Treeview(
-            middle,
-            columns=("優先", "照明", "実験", "服装", "内容", "距離 m", "記録", "秒", "進捗"),
-            show="headings",
-            height=11,
-            selectmode="browse",
-        )
-        for col, w in zip(self.tree["columns"], [42, 50, 100, 60, 155, 125, 45, 44, 105]):
-            self.tree.heading(col, text=col)
-            self.tree.column(col, width=w, minwidth=36)
-        scroll = ttk.Scrollbar(middle, command=self.tree.yview)
-        scroll.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.tag_configure("取得済み", foreground="#197257")
-        self.tree.tag_configure("要確認", foreground="#a34e00")
-        self.tree.tag_configure("再撮影必要", foreground="#aa1626")
-        self.tree.bind(
-            "<Double-1>",
-            lambda e: self.guard(lambda: self.show(self.folder()) if self.folder() else None),
-        )
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.summary())
-        self.path = tk.StringVar()
-        ttk.Label(root, textvariable=self.path).pack(anchor="w")
-        self.scan()
-        self.refresh()
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.tick()
+        self.build()
 
     def guard(self, cmd):
         if self.busy:
@@ -198,7 +93,7 @@ class App:
             self.book = session(True)
             self.last = None
             self.equip.set("")
-            self.mode.set("すべて")
+            self.mode.set("姿勢・距離")
             self.light.set("すべて")
             self.refresh()
 
@@ -288,7 +183,7 @@ class App:
 
         form(
             self.root,
-            "照明条件　ID変更で追加",
+            light_name(key) + "　ID変更で追加",
             dict(id="照明ID", room="室内照明ON", led="LED ON", **{k: k for k in LIGHT}),
             dict(lights[key], id=key),
             save,
@@ -303,6 +198,7 @@ class App:
             if not name:
                 raise ValueError("服装IDを指定")
             self.mode.set("指定服装")
+            self.light.set("すべて")
             self.configure(dict(clothes={**c, name: v}))
 
         form(
@@ -315,13 +211,13 @@ class App:
 
     def scan(self):
         devs = devices()
-        self.cameras["values"] = devs
+        self.devs = devs
         self.dev.set(devs[0] if devs else "")
         try:
             mics = list(sources())
         except Exception:
             mics = []
-        self.mics["values"] = mics
+        self.inputs = mics
         self.mic.set(next((s for s in mics if "920" in s.lower()), ""))
 
     def inspect(self):
@@ -345,12 +241,21 @@ class App:
 
     def refresh(self, prefer=None):
         self.path.set(str(self.book.path))
-        self.lights["values"] = ["すべて", *self.book.cfg["lights"]]
+        self.light_keys = ["すべて", *self.book.cfg["lights"]]
+        if self.mode.get() == "音声":
+            self.light.set("すべて")
+        self.lights.configure(
+            state="disabled" if self.mode.get() == "音声" else "readonly",
+            values=[light_name(k) for k in self.light_keys],
+        )
+        self.light_label.set(light_name(self.light.get()))
+        self.mode_btn.configure(text=self.mode.get() + "  ▾")
+        self.progress.configure(text=self.counts(self.mode.get()))
         self.tree.delete(*self.tree.get_children())
         self.visible = {}
         pending = []
         for t in self.book.tasks:
-            if self.mode.get() not in ("すべて", t["mode"]) or self.light.get() not in (
+            if self.mode.get() != t["mode"] or self.light.get() not in (
                 "すべて",
                 t["light"],
             ):
@@ -367,13 +272,21 @@ class App:
                 iid=key,
                 tags=(state,),
                 values=(
-                    t["priority"],
-                    t["light"],
-                    t["mode"],
-                    t["cloth"],
-                    t["label"],
-                    ds,
-                    t["source"],
+                    light_name(t["light"]) if t["light"] else "音声",
+                    " ".join(
+                        filter(
+                            None,
+                            [
+                                t["cloth"],
+                                t["label"],
+                                (
+                                    ds + "m"
+                                    if ds and (t["source"] == "C" or self.book.cfg["single"])
+                                    else ""
+                                ),
+                            ],
+                        )
+                    ),
                     t["rows"][-1]["planned_end_s"],
                     state,
                 ),
@@ -381,21 +294,11 @@ class App:
         if self.visible:
             key = prefer if prefer in self.visible else (pending or list(self.visible))[0]
             self.tree.selection_set(key)
-            self.tree.see(key)
+            if list(self.visible).index(key) < 4:
+                self.tree.yview_moveto(0)
+            else:
+                self.tree.see(key)
         self.summary()
-
-    def summary(self):
-        if self.busy:
-            return
-        if not self.tree.selection():
-            self.stats.set("該当条件なし。服装登録または絞り込みを確認")
-            return
-        t = self.selected()
-        self.stats.set(
-            "選択　"
-            + " → ".join(str(r["distance_m"]) + " " + r["action"] for r in t["rows"])
-            + f"　概算上限 {estimate(t)/1e9:.2f} GB　一覧 {len(self.visible)}本"
-        )
 
     def mark(self, state):
         t = self.selected()
@@ -458,6 +361,10 @@ class App:
     def start(self, test=False):
         if self.restore_error:
             raise RuntimeError("カメラ復元未確認。設定を確認してから再起動")
+        if self.busy or self.overlay:
+            return
+        preview_active = self.live is not None
+        self.end_preview()
         task = copy.deepcopy(self.selected())
         cfg = dict(
             self.book.cfg,
@@ -491,10 +398,16 @@ class App:
             task.update(mode="10秒テスト", label="試験", rows=rec.plan("00_test", 0, 0))
             task["rows"][0]["action"] = "テスト"
         light = cfg["lights"].get(task["light"], {})
-        text = f"記録 {task['source']}　{task['mode']}　{task['label']}　服装 {task['cloth']}　照明 {task['light']}\n"
+        text = f"記録 {SOURCES[task['source']]}　{task['mode']}　{task['label']}　服装 {task['cloth']}　{light_name(task['light'])}\n"
         if light:
-            text += f"室内灯 {light['room']}　LED {light['led']}　照度 {light.get('照度lx') or '未測定'}\n"
+            text += f"室内灯 {'入' if light['room'] else '切'}　LED {'入' if light['led'] else '切'}　照度 {light.get('照度lx') or '未測定'}\n"
         text += " → ".join(str(r["distance_m"]) + " " + r["action"] for r in task["rows"])
+        if self.display.get() == DISPLAY[2]:
+            if task["source"] == "C":
+                raise ValueError(
+                    "発話案内を表示するため、音声は低輝度または通常表示を選択してください"
+                )
+            text += "\n暗転中はスペースで中断・保存。クリックまたはEscで低輝度表示に戻ります。音確認を済ませてください。"
         if not messagebox.askyesno(
             "記録前確認",
             text
@@ -511,9 +424,8 @@ class App:
         self.stop.clear()
         self.tree.set(task["id"], "進捗", "録画中")
         self.tree.configure(selectmode="none")
-        for w in self.locked:
-            w.configure(state="disabled")
-        self.stats.set(text.replace("\n", "　"))
+        self.resume_preview = preview_active
+        self.show_stage(task)
 
         def worker():
             try:
@@ -540,13 +452,11 @@ class App:
     def finish(self, result, params):
         task, folder, test = params
         self.busy = False
-        self.banner.configure(font=("", 16, "bold"), foreground="#075567")
         self.last = folder
         self.camera = None
-        self.pic.configure(image="")
-        self.pic.photo = None
-        for w in self.locked:
-            w.configure(state="readonly" if isinstance(w, ttk.Combobox) else "normal")
+        self.after_stage = None
+        self.resume_preview = self.resume_preview and not result["errors"]
+        self.completed(result)
         self.tree.configure(selectmode="browse")
         self.restore_error = result.get("restore_failed", False)
         if not self.closing:
@@ -576,37 +486,23 @@ class App:
                 ]
             )
         self.refresh(task["id"] if test or result["errors"] else None)
-        if self.tree.selection():
-            nxt = self.selected()
-            self.stats.set(
-                "次の選択　"
-                + nxt["light"]
-                + " "
-                + nxt["mode"]
-                + " "
-                + nxt["cloth"]
-                + " "
-                + nxt["label"]
-                + "　直前の記録 "
-                + folder.name
-            )
         if not self.closing:
             if result["errors"]:
-                messagebox.showwarning("要確認", msg)
+                self.after_stage = lambda: messagebox.showwarning("要確認", msg)
             elif test:
-                self.show(folder)
+                self.after_stage = lambda: self.show(folder)
 
     def tick(self):
         while not self.events.empty():
             kind, a, b = self.events.get()
             if kind == "progress":
-                speaking = a.startswith("●")
-                voice = speaking or a.startswith("■")
-                self.banner.configure(
-                    font=("", 24 if voice else 16, "bold"),
-                    foreground="#007335" if speaking else "#aa3100" if voice else "#075567",
+                self.draw(
+                    *(
+                        ("保存中", "中断・保存しています", "")
+                        if self.stop.is_set()
+                        else guide(a, self.stage_mode)
+                    )
                 )
-                self.state.set(a)
                 if b and not self.stop.is_set():
                     beep(self.root, b)
             else:
@@ -614,30 +510,28 @@ class App:
                     self.finish(a, b)
                 except Exception as e:
                     self.state.set("進捗保存要確認 " + str(e))
+                    self.draw("エラー", "進捗の保存を確認してください", "")
         if self.closing and not self.busy:
             self.root.destroy()
             return
-        cam = self.camera
-        if cam:
-            packet, hz = cam.preview()
-            if packet:
-                try:
-                    self.pic.photo = image(packet[0])
-                    self.pic.configure(image=self.pic.photo)
-                except Exception:
-                    self.state.set("プレビュー表示失敗。記録結果を確認してください")
-        status = self.s.status()
-        self.info.set(
-            f"空き {shutil.disk_usage(self.book.path).free/1e9:.1f} GB　固定TF {'○' if status['tf_ok'] else '不足'}　"
-            + " ".join(
-                k[1:] + ":" + (str(status[k]["hz"]) if status[k]["fresh"] else "未受信")
-                for k in TYPES
-                if k != "/tf_static"
-            )
-        )
+        if self.live or (self.camera and self.stage_display == DISPLAY[0]):
+            try:
+                self.preview_frame(self.live or self.camera, self.pic if self.live else self.thumb)
+            except Exception:
+                self.state.set("プレビュー表示失敗。記録結果を確認してください")
+        if time.monotonic() >= getattr(self, "next_check", 0) and not self.busy:
+            self.next_check = time.monotonic() + 2
+            try:
+                self.devs = devices()
+            except OSError:
+                self.devs = []
+        self.indicators(self.s.status())
+        self.info.set(f"空き {shutil.disk_usage(self.book.path).free/1e9:.1f} GB")
         self.root.after(100, self.tick)
 
     def close(self):
+        if self.live:
+            self.live.close()
         self.closing = True
         self.stop.set()
 
