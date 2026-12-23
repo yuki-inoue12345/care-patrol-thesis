@@ -286,8 +286,21 @@ class Control:
     def verify(self):
         current = snapshot(self.device)
         self.report["actual"] = current
+        tolerated = {}
+        mismatches = []
+        for key, requested in self.request.items():
+            actual = current["controls"].get(key)
+            if actual == requested:
+                continue
+            if key == "gain" and type(actual) is int and abs(actual - requested) <= 1:
+                tolerated[key] = dict(requested=requested, actual=actual, delta=actual - requested)
+            else:
+                mismatches.append(key)
+        self.report.setdefault("verifications", []).append(
+            dict(tolerated=tolerated, mismatches=mismatches)
+        )
         self.save()
-        if any(current["controls"].get(k) != v for k, v in self.request.items()):
+        if mismatches:
             raise RuntimeError("カメラ設定不一致")
 
     def restore(self):

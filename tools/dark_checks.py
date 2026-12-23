@@ -632,3 +632,53 @@ def test_blackout_recording_and_preview_return(tmp_path, monkeypatch, interrupt)
     finally:
         a.close()
         root.mainloop()
+
+
+@pytest.mark.parametrize(
+    "requested,actual,other,ok",
+    [
+        (60, 59, {}, True),
+        (59, 58, {}, True),
+        (60, 60, {}, True),
+        (60, 61, {}, True),
+        (60, 58, {}, False),
+        (60, 62, {}, False),
+        (60, None, {}, False),
+        (60, 59, {"exposure_time_absolute": 249}, False),
+        (60, 59, {"auto_exposure": 3}, False),
+    ],
+)
+def test_gain_readback(tmp_path, monkeypatch, cfg, requested, actual, other, ok):
+    cfg.update(gain=requested, exposure=250)
+    values = dict(auto_exposure=1, exposure_time_absolute=250, gain=requested)
+    fmt = "Width/Height : 640/480\nPixel Format : 'MJPG'\nFrames per second: 15.000"
+    monkeypatch.setattr(dev, "snapshot", lambda _: dict(current=fmt, controls=values.copy()))
+    monkeypatch.setattr(dev, "vctl", lambda *_: None)
+    ctl = dev.Control("mock", "手動露出＋ゲイン", cfg, tmp_path)
+    values.update(other)
+    if actual is None:
+        del values["gain"]
+    else:
+        values["gain"] = actual
+    for verify in (ctl.apply, ctl.verify):
+        if ok:
+            verify()
+        else:
+            with pytest.raises(RuntimeError, match="カメラ設定不一致"):
+                verify()
+    report = json.loads((tmp_path / "controls.json").read_text())
+    assert report["requested"]["gain"] == requested
+    assert report["actual"]["controls"] == values
+    assert len(report["verifications"]) == 2
+    for check in report["verifications"]:
+        assert bool(check["mismatches"]) == (not ok)
+        if actual is not None and abs(actual - requested) == 1:
+            assert check["tolerated"]["gain"] == dict(
+                requested=requested, actual=actual, delta=actual - requested
+            )
+        else:
+            assert not check["tolerated"]
+    if ok and actual != requested:
+        with pytest.raises(RuntimeError, match="設定復元"):
+            ctl.restore()
+        assert ctl.report["restored"] is False and "gain" in ctl.report["different"]
