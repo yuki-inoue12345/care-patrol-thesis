@@ -104,6 +104,13 @@ def worker(mode, out):
         verify_file(path, cfg['sha256'][key])
     require(Path(cfg['camera_device']).is_char_device(), 'カメラ未接続')
     require(selection(mp, plan['waypoints'], plan['loop']) == choice, '監査中に地図または経路が変更されました')
+    corridor_path = cfg.get('corridor_config')
+    if corridor_path:
+        from site_runtime import check_limits
+        from corridor.bridge import config
+        config(corridor_path)
+        require(check_limits(report['driver'], report['controller'], report['smoother']),
+                '介護低速の実効値が不一致')
     if mode == 'audit':
         print('AUDIT_OK', flush=True)
         return 0
@@ -111,6 +118,9 @@ def worker(mode, out):
     require(input('GUIによる現場確認を待機: ') == 'ISOLATED', '現場確認なし')
     f, c = commands(root, cfg, paths, out)
     os.environ['PYTHONPATH'] = str(paths['camera'].parent) + os.pathsep + os.environ.get('PYTHONPATH', '')
+    if corridor_path:
+        f = [*f, '--corridor-config', corridor_path]
+        c = [*c, '--corridor-config', corridor_path]
     return supervise(f, c, out)
 
 
@@ -190,6 +200,8 @@ class ExternalApp:
             self.buttons[key] = button
         ttk.Label(box, textvariable=self.note, wraplength=550).grid(row=7, columnspan=3, sticky='w', pady=12)
         self.detail = tk.StringVar()
+        self.corridor = tk.StringVar()
+        ttk.Label(box, textvariable=self.corridor, wraplength=550).grid(row=9, columnspan=3, sticky='w')
         ttk.Label(box, textvariable=self.detail, wraplength=550).grid(row=8, columnspan=3, sticky='w')
         self.tick()
 
@@ -303,6 +315,7 @@ class ExternalApp:
                 self.audit_ok = True
             elif line.startswith('CARE_STATE='):
                 self.status = json.loads(line.split('=',1)[1])
+                self.corridor.set(self.status.get('corridor', ''))
             elif line.startswith(('BLOCKED:', '手動操作', '再開不可:', '異常終了:')):
                 self.note.set(line)
         elif kind == 'io_error':

@@ -158,13 +158,16 @@ class CarePatrolFollower(renya.WaypointFollower):
         self._report()
 
     def _report(self):
+        held = self.phase == 'held' and not self._is_shutting_down()
+        blocker = self._release_blocker() if held else None
         self._status.publish(encode(
             generation=self.generation, event=self.event, phase=self.phase,
             window=self.window, sequence=self.last_seq, absent=self.absent,
             index=self.index + 1, waypoint=self.waypoints[self.index].number,
             manual_hold=self.manual_hold, reason=self.reason,
-            completion_blocker=(self._release_blocker()
-                                if self.phase == 'held' and not self._is_shutting_down() else None),
+            completion_blocker=blocker,
+            interaction_safe=bool(held and self.supervised and blocker in (None, 'absence')
+                                  and fresh(self.last_capture, FRAME_AGE)),
             shutdown=self.shutdown_state, cleanup_confirmed=self.cleanup_confirmed,
             sent=monotonic(), stops_confirmed=self.stops_confirmed,
             resumes_confirmed=self.resumes_confirmed, held_since=self.held_since,
@@ -637,6 +640,17 @@ class CarePatrolFollower(renya.WaypointFollower):
         self.camera = camera
         self.last_capture, self.last_valid, self.latest_present = capture, now, present
         self.present = self.present + 1 if present else 0
+        threshold = getattr(self, 'corridor_threshold', None)
+        immediate = False
+        if threshold is not None and self.phase == 'running':
+            from corridor.policy import response
+            decision = response(data.get('corridor'), present, threshold, now-capture)
+            if decision == 'fault' or (decision == 'stop' and self._native_busy()):
+                self._fault('corridor tracking or ranging evidence lost')
+                return
+            if decision == 'continue':
+                return
+            immediate = True
         if self.phase == 'vision_wait':
             self.recovery_samples += 1
             if self.recovery_samples >= SAMPLES:
@@ -660,7 +674,7 @@ class CarePatrolFollower(renya.WaypointFollower):
             self.person_search_started_at = self.get_clock().now()
             self.window = uuid4().hex
             self._report()
-        elif not self.event and self.present >= SAMPLES and self.phase in (
+        elif not self.event and (immediate or self.present >= SAMPLES) and self.phase in (
             'running', 'stopping', 'held',
         ):
             if self.phase == 'running' and self._native_busy():
@@ -961,7 +975,14 @@ def main():
                         help='single-floor trial only: ignore last WP map marker in memory')
     parser.add_argument('--supervised', action='store_true')
     parser.add_argument('--approve-existing-drive', action='store_true')
+    parser.add_argument('--corridor-config')
     args = parser.parse_args()
+    threshold = None
+    if args.corridor_config:
+        if not args.supervised:
+            parser.error('corridor requires supervised release')
+        from corridor.bridge import config, limit
+        threshold = limit(config(args.corridor_config))
     options = dict(start_index=args.start_index, switch_distance=args.switch_distance,
                    base_frame=args.base_frame)
     if args.supervised:
@@ -1004,6 +1025,7 @@ def main():
             args.namespace, shutdown_request=request, supervised=args.supervised,
             ignore_terminal_map_change=args.ignore_terminal_map_change,
         )
+        node.corridor_threshold = threshold
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         while rclpy.ok() and not node._is_shutting_down():

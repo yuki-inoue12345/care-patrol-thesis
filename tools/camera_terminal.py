@@ -41,6 +41,7 @@ class Camera(Node):
         else:
             require_isolated(namespace)
         super().__init__('patrol_camera', namespace=namespace, use_global_arguments=False)
+        self.corridor = None
         self.feed = feed
         self.journal = journal
         self.camera = uuid4().hex
@@ -105,7 +106,8 @@ class Camera(Node):
                 'follower_generation': self.generation, 'waypoint_index': status['index'],
                 'detection_capture_monotonic': capture, 'detected': not manual,
                 'source': 'manual' if manual else 'person',
-                'count': observation.count, 'consecutive': SAMPLES, 'required': SAMPLES,
+                'count': observation.count, 'consecutive': 1 if getattr(self, 'corridor', None) else SAMPLES,
+                'required': 1 if getattr(self, 'corridor', None) else SAMPLES,
             }
             if timing.get('event_id') == event:
                 self.record['timing'] = timing
@@ -120,6 +122,8 @@ class Camera(Node):
             ))
 
     def fail(self, reason):
+        if getattr(self, 'corridor', None):
+            self.corridor.audio.cancel.set()
         self.failure = self.failure or reason
         self._send('fault', reason=self.failure)
 
@@ -148,6 +152,8 @@ class Camera(Node):
         result = self.feed.analyzed.get()
         if result is not None and result[0] > self.last_seq:
             self._publish_observation(result, now)
+        if getattr(self, 'corridor', None):
+            self.corridor.tick(status, monotonic())
 
     def _publish_observation(self, result, now):
         seq, _, (packet, observation, _, _) = result
@@ -159,9 +165,14 @@ class Camera(Node):
             self.candidates.append((event, image, observation, capture))
         elif not detected and fresh(capture, FRAME_AGE, now) and self.status.get('manual_hold'):
             self.clear_frames.append(('manual_' + event, image, observation, capture))
-        self._send('observation', event=event, sequence=seq, present=detected, capture=capture)
+        extra = {}
+        if getattr(self, 'corridor', None):
+            extra['corridor'] = self.corridor.observe(event, capture, image, observation, now, self.status)
+        self._send('observation', event=event, sequence=seq, present=detected, capture=capture, **extra)
 
     def completion_blocker(self, latest, now):
+        if getattr(self, 'corridor', None) and self.corridor.audio.blocked():
+            return 'fault'
         if self.real_audit:
             return 'independent_stop_unverified'
         status = self.status
@@ -223,6 +234,7 @@ class Camera(Node):
         return dict(phase=self.status.get('phase') if current else None, index=self.status.get('index'),
                     manual=self.status.get('manual_hold'), present=present, sent=now,
                     pending=bool(self.pause_pending or self.pending),
+                    corridor=self.corridor.display() if getattr(self, 'corridor', None) else '',
                     ready=self.completion_blocker(latest, now) is None)
 
     def complete(self):
@@ -303,7 +315,13 @@ def main():
         '--font', type=Path, help='Japanese TrueType/OpenType font for the preview',
     )
     parser.add_argument('--trial', choices=('mock', 'supervised'), default='mock')
+    parser.add_argument('--corridor-config')
     args = parser.parse_args()
+    if args.corridor_config:
+        if args.trial != 'supervised':
+            parser.error('corridor requires supervised release')
+        from corridor.bridge import config, connect
+        cfg = config(args.corridor_config)
     supervised = args.trial == 'supervised'
     if args.terminal and not sys.stdin.isatty():
         parser.error("--terminal requires an interactive terminal")
@@ -361,6 +379,8 @@ def main():
     try:
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.SIGTERM)
         camera = Camera(args.namespace, feed, journal, supervised=supervised)
+        if args.corridor_config:
+            camera.corridor = connect(camera, args.output, cfg)
         workers = [
             Thread(target=feed.capture, args=(open_source, 30.0 if args.video else None),
                    daemon=True),
@@ -467,6 +487,8 @@ def main():
                         exit_acknowledged = camera.end_by_operator()
                     report = camera.summary(end_reason, exit_acknowledged)
                 finally:
+                    if camera.corridor:
+                        camera.corridor.audio.close()
                     camera.destroy_node()
         finally:
             rclpy.try_shutdown()
