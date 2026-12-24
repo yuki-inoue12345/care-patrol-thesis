@@ -1,0 +1,42 @@
+{
+  "distress": {
+    "path": "/home/inoue-yuki/.local/share/care-corridor/replies/distress.wav",
+    "text": "職員を呼びますので、そのままお待ちください。",
+    "speaker": 3,
+    "sha256": "a4be8d224c57d99db3392a3367a8165864f64ab55b17ab2e8550050693fa4310",
+    "channels": 1,
+    "sample_width": 2,
+    "sample_rate": 24000,
+    "duration_s": 3.723
+  },
+  "toilet": {
+    "path": "/home/inoue-yuki/.local/share/care-corridor/replies/toilet.wav",
+    "text": "職員にお伝えしますので、少々お待ちください。",
+    "speaker": 3,
+    "sha256": "e6e935521176cbb63cbb8a8806ab100ac9a7c5eabbc09486e39f07a37ca5b81b",
+    "channels": 1,
+    "sample_width": 2,
+    "sample_rate": 24000,
+    "duration_s": 4.064
+  },
+  "ok": {
+    "path": "/home/inoue-yuki/.local/share/care-corridor/replies/ok.wav",
+    "text": "承知しました。お気をつけてお過ごしください。",
+    "speaker": 3,
+    "sha256": "40f975d860dbe6085d89f60880a3946edd1805031d6db28634a009307897cfa0",
+    "channels": 1,
+    "sample_width": 2,
+    "sample_rate": 24000,
+    "duration_s": 3.563
+  },
+  "general": {
+    "path": "/home/inoue-yuki/.local/share/care-corridor/replies/general.wav",
+    "text": "職員にお伝えしますので、そのままお待ちください。",
+    "speaker": 3,
+    "sha256": "068d499c47c4a01539677ddc90fd0348e1550d53bfe987629962c3e30c4d00e2",
+    "channels": 1,
+    "sample_width": 2,
+    "sample_rate": 24000,
+    "duration_s": 4.128
+  }
+}
