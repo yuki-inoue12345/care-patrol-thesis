@@ -147,3 +147,174 @@ def observe(report, choice):
     finally:
         rclpy.try_shutdown()
     checks['active_driver_and_map_files'] = normal_evidence(report, choice)
+
+
+def live_audit_for_reviewed_parent(plan, expected_map, seconds):
+    """Read-only ROS audit matching check_autonomy.live_audit for reviewed parent profiles.
+
+    Legacy d70f22d delegates directly to unmodified launcher.check_autonomy.live_audit.
+    NUC current profile d70f22d-nuc-20261224 executes the identical checks, ordering,
+    timeouts, pre-subscription passive-driver verification, and ROS cleanup.
+    """
+    if os.environ.get('ROS_DOMAIN_ID') != '54' or os.environ.get('ROS_DISTRO') != 'jazzy':
+        raise ValueError('explicit ROS Jazzy / domain 54 required')
+    from care_patrol.thesis_follower import (
+        REVIEWED_SUPERVISED_PARENTS,
+        SUPERVISED_RELEASE_REVIEWED,
+        reviewed_parent,
+    )
+    from launcher.check_autonomy import (
+        ACTIONS,
+        finite,
+        graph_checks,
+        live_audit,
+        summarize_samples,
+        wait_graph,
+    )
+    parent = reviewed_parent()
+    if parent == 'd70f22d':
+        return live_audit(plan, expected_map, seconds)
+    if parent != 'd70f22d-nuc-20261224' or parent not in REVIEWED_SUPERVISED_PARENTS:
+        raise ValueError('wrong parent version')
+    from care_patrol.real_drive_evidence import parse_drive_status
+    import rclpy
+    from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+    from diagnostic_msgs.msg import DiagnosticArray
+    from action_msgs.msg import GoalStatusArray
+    from rcl_interfaces.srv import GetParameters
+    from rcl_interfaces.msg import ParameterType
+    from lifecycle_msgs.srv import GetState
+    from std_msgs.msg import Bool
+    from uuid import uuid4
+    from rclpy.signals import SignalHandlerOptions
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    node = None
+    try:
+        node = rclpy.create_node('care_patrol_audit_'+uuid4().hex[:10], use_global_arguments=False,
+                                 enable_rosout=False, start_parameter_services=False)
+        rows = []
+        statuses = {}
+        active_seen = set()
+        external_stop_seen = []
+        malformed = []
+        invalid_status = set()
+
+        def drive(msg):
+            s = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            matched = [v for v in msg.status if v.name == 'roboteq/drive']
+            if len(matched) != 1:
+                malformed.append('diagnostic status cardinality')
+                return
+            v = matched[0]
+            rows.append((s, node.get_clock().now().nanoseconds,
+                         parse_drive_status(v.level, ((p.key, p.value) for p in v.values))))
+
+        def status(msg, action):
+            if any(x.status not in (1, 2, 3, 4, 5, 6) for x in msg.status_list):
+                invalid_status.add(action)
+            active = [x.status for x in msg.status_list if x.status in (1, 2, 3)]
+            statuses[action] = active
+            if active:
+                active_seen.add(action)
+
+        node.create_subscription(Bool, '/elevator_safety_stop',
+                                 lambda m: external_stop_seen.append(m.data), qos_profile_sensor_data)
+        for a in ACTIONS:
+            node.create_subscription(GoalStatusArray, f'/{a}/_action/status',
+                                     lambda m, a=a: status(m, a),
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+        def spin_until(deadline):
+            while time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=min(.1, max(0, deadline - time.monotonic())))
+
+        def call(srv, path, req):
+            client = node.create_client(srv, path)
+            try:
+                if not client.wait_for_service(timeout_sec=2):
+                    return None
+                f = client.call_async(req)
+                until = time.monotonic() + 3
+                while not f.done() and time.monotonic() < until:
+                    rclpy.spin_once(node, timeout_sec=.1)
+                return f.result() if f.done() else None
+            finally:
+                node.destroy_client(client)
+
+        def get_params(path, names):
+            req = GetParameters.Request()
+            req.names = names
+            result = call(GetParameters, path + '/get_parameters', req)
+            if result is None or len(result.values) != len(names):
+                return {}
+            out = {}
+            for name, v in zip(names, result.values):
+                key = {
+                    ParameterType.PARAMETER_BOOL: 'bool_value',
+                    ParameterType.PARAMETER_DOUBLE: 'double_value',
+                    ParameterType.PARAMETER_DOUBLE_ARRAY: 'double_array_value',
+                    ParameterType.PARAMETER_STRING: 'string_value',
+                }.get(v.type)
+                if key:
+                    val = getattr(v, key)
+                    out[name] = list(val) if key == 'double_array_value' else val
+            return out
+
+        def full(name, ns):
+            return ns.rstrip('/') + '/' + name
+
+        topics = ['/cmd_vel', '/odom', '/roboteq/drive_diagnostics', '/stop', '/cmd_vel_direct',
+                  '/cmd_vel_teleop', '/care_patrol/person/input', '/care_patrol/person/status',
+                  *[f'/{a}/_action/status' for a in ACTIONS]]
+
+        def snapshot():
+            return ([full(n, ns) for n, ns in node.get_node_names_and_namespaces()],
+                    {t: [full(e.node_name, e.node_namespace) for e in node.get_publishers_info_by_topic(t)] for t in topics},
+                    {t: [full(e.node_name, e.node_namespace) for e in node.get_subscriptions_info_by_topic(t)] for t in topics})
+
+        spin_until(time.monotonic() + 3)
+        first, graph_history = wait_graph(snapshot, spin_until)
+        # Query the ROS parameter BEFORE subscribing: the unmodified driver
+        # would otherwise send FF/FS/FM/A merely because of this observer.
+        if first[0].count('/roboteq_ros2_driver') != 1 or first[1]['/roboteq/drive_diagnostics'] != ['/roboteq_ros2_driver']:
+            raise ValueError('driver identity is ambiguous; no diagnostic subscription created')
+        driver = get_params('/roboteq_ros2_driver', ['drive_diagnostics_active_queries', 'wheel_circumference'])
+        if driver.get('drive_diagnostics_active_queries') is not False:
+            raise ValueError('passive driver not confirmed; no diagnostic subscription created')
+        node.create_subscription(DiagnosticArray, '/roboteq/drive_diagnostics', drive, qos_profile_sensor_data)
+        map_params = get_params('/map_server', ['yaml_filename'])
+        controller = get_params('/controller_server', ['FollowPath.vx_max', 'FollowPath.vx_min', 'FollowPath.wz_max'])
+        smoother = get_params('/velocity_smoother', ['max_velocity', 'min_velocity'])
+        lifecycle = {}
+        for n in ('map_server', 'amcl', 'controller_server', 'planner_server', 'bt_navigator', 'velocity_smoother'):
+            res = call(GetState, '/' + n + '/get_state', GetState.Request())
+            lifecycle[n] = res.current_state.label if res is not None else 'unconfirmed'
+        # New observation window; retain earlier active/external stop observations.
+        rows.clear()
+        spin_until(time.monotonic() + seconds)
+        last = snapshot()
+        checks = graph_checks(*last)
+        checks['graph_first_sample'] = all(graph_checks(*first).values())
+        checks['queries_disabled'] = driver.get('drive_diagnostics_active_queries') is False
+        checks['wheel_circumference_known'] = finite(driver.get('wheel_circumference')) and driver['wheel_circumference'] > 0
+        actual = map_params.get('yaml_filename')
+        checks['map_parameter_matches'] = bool(actual and Path(actual).resolve() == expected_map.resolve() and expected_map.is_file())
+        checks['lifecycle_active'] = all(v == 'active' for v in lifecycle.values())
+        checks['both_action_status_observed_idle'] = (set(statuses) == set(ACTIONS) and not active_seen
+                                                      and not invalid_status and not any(statuses.values()))
+        checks['no_external_stop_observed'] = not any(external_stop_seen)
+        diag = summarize_samples(rows, node.get_clock().now().nanoseconds)
+        checks['fresh_stationary_diagnostics'] = diag['fresh_stationary'] and not malformed
+        # Configured values are reported, NOT modified or interpreted as a measured speed bound.
+        return dict(plan=plan, checks=checks, graph_discovery=graph_history, nodes=last[0], publishers=last[1],
+                    subscribers=last[2], driver=driver, map=map_params, lifecycle=lifecycle, controller=controller,
+                    smoother=smoother, diagnostics=diag, malformed=malformed, action_status=statuses,
+                    active_goal_seen=sorted(active_seen), invalid_action_status_seen=sorted(invalid_status),
+                    external_stop_samples=len(external_stop_seen), release_gate=SUPERVISED_RELEASE_REVIEWED,
+                    motion_authorized=False, notes=['DDS discovery is not a safety interlock.',
+                    'Missing action status is unconfirmed, not idle; map parameter is not loaded-map proof.',
+                    'Physical stop, mux arbitration, camera, TF/scan stability and approved speed remain onsite checks.'])
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()

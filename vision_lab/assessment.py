@@ -40,22 +40,128 @@ WORDS = {
     "ピンク": "pink",
     "青": "blue",
     "青色": "blue",
+    "水色": "light blue",
     "グレー": "gray",
+    "灰色": "gray",
     "grey": "gray",
+    "ベージュ": "beige",
+    "茶": "brown",
+    "茶色": "brown",
+    "緑": "green",
+    "緑色": "green",
+    "赤": "red",
+    "赤色": "red",
+    "黄": "yellow",
+    "黄色": "yellow",
+    "紫": "purple",
+    "紫色": "purple",
+    "オレンジ": "orange",
     "ポロシャツ": "polo shirt",
+    "polo": "polo shirt",
+    "tシャツ": "t-shirt",
+    "tshirt": "t-shirt",
     "スクラブ": "scrubs",
+    "scrub": "scrubs",
     "ジャケット": "jacket",
+    "ブルゾン": "jacket",
+    "カーディガン": "cardigan",
+    "パーカー": "hoodie",
+    "ベスト": "vest",
+    "エプロン": "apron",
+    "コート": "coat",
+    "セーター": "sweater",
     "デニムパンツ": "jeans",
+    "ジーンズ": "jeans",
     "ズボン": "pants",
+    "スラックス": "pants",
+    "trousers": "pants",
+    "slacks": "pants",
     "スカート": "skirt",
     "消毒液": "sanitizer",
     "名札": "name tag",
+    "ネームプレート": "name tag",
+    "ストラップ": "lanyard",
 }
+
+# V8-inspired field weights (normalized dynamically over user-specified fields only).
+FIELD_WEIGHTS = {
+    "upper_color": 0.30,
+    "upper_type": 0.22,
+    "upper_features": 0.14,
+    "inner_color": 0.08,
+    "lower_color": 0.14,
+    "lower_type": 0.08,
+    "accessories": 0.08,
+    "carried_items": 0.08,
+    "distinct": 0.18,
+}
+
+# V8-inspired pairwise similarity tables (symmetric).
+COLOR_SIM = {
+    frozenset(("navy", "blue")): 0.78,
+    frozenset(("navy", "dark blue")): 0.90,
+    frozenset(("blue", "dark blue")): 0.85,
+    frozenset(("blue", "light blue")): 0.75,
+    frozenset(("black", "navy")): 0.45,
+    frozenset(("black", "gray")): 0.45,
+    frozenset(("gray", "white")): 0.45,
+    frozenset(("beige", "white")): 0.55,
+    frozenset(("beige", "brown")): 0.65,
+    frozenset(("pink", "red")): 0.55,
+}
+
+GARMENT_SIM = {
+    frozenset(("polo shirt", "shirt")): 0.75,
+    frozenset(("t-shirt", "shirt")): 0.70,
+    frozenset(("t-shirt", "polo shirt")): 0.65,
+    frozenset(("scrubs", "shirt")): 0.60,
+    frozenset(("scrubs", "t-shirt")): 0.60,
+    frozenset(("jacket", "cardigan")): 0.60,
+    frozenset(("jacket", "coat")): 0.70,
+    frozenset(("jacket", "hoodie")): 0.55,
+    frozenset(("pants", "jeans")): 0.85,
+}
+
+UNKNOWN_TOKENS = {"", "unknown", "不明", "none", "n/a", "unidentified"}
 
 
 def norm(s):
-    v = unicodedata.normalize("NFKC", s).casefold().strip().replace("_", " ")
+    v = unicodedata.normalize("NFKC", str(s)).casefold().strip().replace("_", " ")
     return WORDS.get(v, v)
+
+
+def color_similarity(expected, observed):
+    if expected == observed:
+        return 1.0
+    if expected in observed or observed in expected:
+        return 0.85
+    return COLOR_SIM.get(frozenset((expected, observed)), 0.0)
+
+
+def garment_similarity(expected, observed):
+    if expected == observed:
+        return 1.0
+    if expected in observed or observed in expected:
+        return 0.85
+    return GARMENT_SIM.get(frozenset((expected, observed)), 0.0)
+
+
+def token_similarity(field, expected, observed):
+    if field in ("upper_color", "inner_color", "lower_color"):
+        return color_similarity(expected, observed)
+    if field in ("upper_type", "lower_type"):
+        return garment_similarity(expected, observed)
+    if expected == observed:
+        return 1.0
+    if expected in observed or observed in expected:
+        return 0.90
+    exp_words = set(expected.split())
+    obs_words = set(observed.split())
+    if exp_words and obs_words:
+        overlap_ratio = len(exp_words & obs_words) / len(exp_words)
+        if overlap_ratio >= 0.5:
+            return 0.75 * overlap_ratio + 0.15
+    return 0.0
 
 
 def suggest(text):
@@ -99,7 +205,8 @@ def save(rows, path=STORE):
     os.replace(f.name, path)
 
 
-def compare(row, data):
+def _legacy_compare(row, data):
+    """Original f0defea1 strict comparison kept for ablation/regression comparison."""
     specified = [k for k in KEYS if row.get(k)]
     matched, missing, different = [], [], []
     for k in specified:
@@ -113,7 +220,6 @@ def compare(row, data):
         else:
             different.append(k)
     n = len(specified)
-    # Descriptions are for review. Do not silently ignore a possible contradiction.
     marker = norm(row.get("distinct", ""))
     visible = {
         norm(v)
@@ -160,8 +266,147 @@ def compare(row, data):
     )
 
 
-def classify(rows, observations):
-    # Caller supplies consecutive, distinct frames from one uninterrupted track.
+def compare(row, data):
+    """V8-inspired weighted uniform comparison.
+
+    - Only evaluates user-specified attributes; unspecified fields are never required.
+    - `distinct` is optional and evaluated only when specified (no English 2-word trap).
+    - `other` / `note` are memo fields and never block matching or non-match verdicts.
+    """
+    specified = [k for k in KEYS if str(row.get(k, "")).strip()]
+    matched, partial, missing, different = [], [], [], []
+    weight_sum = 0.0
+    score_sum = 0.0
+    observed_weight = 0.0
+    field_scores = {}
+
+    for k in specified:
+        raw = data.get(k)
+        obs_list = raw if isinstance(raw, list) else [raw or ""]
+        observed = {norm(v) for v in obs_list if norm(v) not in UNKNOWN_TOKENS}
+        expected = {
+            norm(v)
+            for v in str(row[k]).replace("、", ",").split(",")
+            if v.strip() and norm(v) not in UNKNOWN_TOKENS
+        }
+        if not expected:
+            continue
+        w = FIELD_WEIGHTS.get(k, 0.08)
+        weight_sum += w
+        if not observed:
+            missing.append(k)
+            field_scores[k] = None
+            continue
+        observed_weight += w
+        # Best match per expected token; require all expected tokens to be supported.
+        sims = [max(token_similarity(k, e, o) for o in observed) for e in expected]
+        fscore = min(sims)
+        field_scores[k] = round(fscore, 3)
+        score_sum += w * fscore
+        if fscore >= 0.85:
+            matched.append(k)
+        elif fscore >= 0.55:
+            partial.append(k)
+        else:
+            different.append(k)
+
+    # Optional facility-specific marker: evaluated ONLY if the user specified it.
+    marker = norm(row.get("distinct", ""))
+    if marker and marker not in UNKNOWN_TOKENS:
+        w = FIELD_WEIGHTS["distinct"]
+        weight_sum += w
+        visible = {
+            norm(v)
+            for k in ("upper_features", "accessories", "carried_items")
+            for v in (data.get(k, []) or [])
+            if isinstance(v, str) and norm(v) not in UNKNOWN_TOKENS
+        }
+        if not visible:
+            missing.append("distinct")
+            field_scores["distinct"] = None
+        else:
+            observed_weight += w
+            fscore = max(token_similarity("distinct", marker, v) for v in visible)
+            field_scores["distinct"] = round(fscore, 3)
+            score_sum += w * fscore
+            if fscore >= 0.80:
+                matched.append("distinct")
+            elif fscore >= 0.55:
+                partial.append("distinct")
+            else:
+                different.append("distinct")
+
+    n = len(matched) + len(partial) + len(missing) + len(different)
+    coverage = (n - len(missing)) / n if n else 0.0
+    score = (score_sum / weight_sum) if weight_sum > 0 else 0.0
+    observed_score = (score_sum / observed_weight) if observed_weight > 0 else 0.0
+
+    # Contradiction guard: prevent false-positive staff pass-through.
+    strong_contradiction = bool(different)
+    # Require sufficient evidence on specified fields with zero contradictions.
+    core_present = True
+    if "upper_color" in field_scores and "upper_color" not in matched and "upper_color" not in partial:
+        core_present = False
+    if "distinct" in field_scores and "distinct" not in matched:
+        core_present = False
+
+    complete = bool(
+        n >= 1
+        and not strong_contradiction
+        and core_present
+        and coverage >= 0.75
+        and score >= 0.80
+        and len(matched) >= 1
+    )
+    # High-confidence 1-image confirmation requires full coverage, strong score,
+    # and at least 2 supporting signals (or 1 distinct marker + upper match, or exact single-field match only if distinct).
+    uncertain = set(norm(u) for u in (data.get("uncertain_features") or []) if str(u).strip())
+    specified_set = set(field_scores.keys())
+    uncertain_conflict = bool(uncertain & specified_set)
+    high_confidence = bool(
+        complete
+        and coverage == 1.0
+        and score >= 0.90
+        and not uncertain_conflict
+        and (len(matched) >= 2 or "distinct" in matched)
+    )
+    non_staff = bool(
+        n >= 1
+        and (
+            ("upper_color" in different and observed_score < 0.55)
+            or (len(different) >= 2 and observed_score < 0.50)
+            or (coverage == 1.0 and len(different) >= 1 and observed_score < 0.45)
+        )
+    )
+
+    return dict(
+        name=row.get("name"),
+        specified=n,
+        coverage=round(coverage, 3),
+        score=round(score, 3),
+        observed_score=round(observed_score, 3),
+        matched=matched,
+        partial=partial,
+        missing=missing,
+        different=different,
+        complete=complete,
+        high_confidence=high_confidence,
+        non_staff=non_staff,
+    )
+
+
+def _valid_observation(obs):
+    features = obs.get("features")
+    return bool(
+        obs.get("clear")
+        and valid(features)
+        and "torso" in features["visible_body_parts"]
+        and features["posture"] != "unknown"
+        and not suspect(obs, features)
+    )
+
+
+def _legacy_classify(rows, observations):
     if not rows or len(observations) < 2:
         return "判定不能"
     a, b = observations[-2:]
@@ -174,18 +419,11 @@ def classify(rows, observations):
     ):
         return "判定不能"
     for x in (a, b):
-        if (
-            not x.get("clear")
-            or not valid(x.get("features"))
-            or x["features"]["uncertain_features"]
-            or "torso" not in x["features"]["visible_body_parts"]
-            or x["features"]["posture"] == "unknown"
-            or suspect(x, x["features"])
-        ):
+        if not _valid_observation(x) or x["features"]["uncertain_features"]:
             return "判定不能"
     verdicts = []
     for r in rows:
-        ca, cb = [compare(r, x["features"]) for x in (a, b)]
+        ca, cb = [_legacy_compare(r, x["features"]) for x in (a, b)]
         if ca != cb or any(a["features"][k] != b["features"][k] for k in KEYS if r.get(k)):
             return "判定不能"
         if ca["complete"]:
@@ -203,6 +441,98 @@ def classify(rows, observations):
     if verdicts.count("職員") == 1 and "判定不能" not in verdicts:
         return "職員"
     return "非職員" if set(verdicts) == {"非職員"} else "判定不能"
+
+
+def classify(rows, observations, *, mode="adaptive_v8"):
+    """Classify a tracked person against registered uniform patterns.
+
+    Modes:
+      - 'adaptive_v8' (default): High-confidence 1-image confirmation or clear non-staff;
+        requests a 2nd image on the same track only when uncertain. Multi-uniform OR-match:
+        sufficient evidence matching ANY registered pattern confirms '職員'.
+      - 'single': Always decides from the latest valid observation.
+      - 'two_frame': Always requires 2 distinct frames on the same track with V8 scoring.
+      - 'legacy': Original f0defea1 strict 2-frame exact-match logic (for comparison).
+    """
+    if not rows or not observations:
+        return "判定不能"
+    if mode == "legacy":
+        return _legacy_classify(rows, observations)
+
+    latest = observations[-1]
+    if not _valid_observation(latest):
+        return "判定不能"
+
+    latest_scores = [compare(r, latest["features"]) for r in rows]
+
+    if mode == "single":
+        if any(c["complete"] for c in latest_scores):
+            return "職員"
+        if all(c["non_staff"] for c in latest_scores):
+            return "非職員"
+        return "判定不能"
+
+    if mode == "adaptive_v8":
+        # 1-image fast confirmation when evidence is unambiguous and high-confidence.
+        if any(c["high_confidence"] for c in latest_scores):
+            return "職員"
+        if all(c["non_staff"] for c in latest_scores) and not latest["features"].get("uncertain_features"):
+            return "非職員"
+        if len(observations) < 2:
+            return "判定不能"
+
+    # Two-frame confirmation (used by 'two_frame' and uncertain cases of 'adaptive_v8').
+    if len(observations) < 2:
+        return "判定不能"
+    a, b = observations[-2:]
+    if (
+        not a.get("track")
+        or a["track"] != b.get("track")
+        or not a.get("frame")
+        or not b.get("frame")
+        or a["frame"] == b["frame"]
+        or not _valid_observation(a)
+        or not _valid_observation(b)
+    ):
+        return "判定不能"
+
+    any_staff = False
+    all_non_staff = True
+    for r in rows:
+        ca, cb = compare(r, a["features"]), compare(r, b["features"])
+        mean_score = 0.5 * (ca["score"] + cb["score"])
+        if (
+            (ca["complete"] and cb["complete"])
+            or (
+                not ca["different"]
+                and not cb["different"]
+                and mean_score >= 0.82
+                and min(ca["coverage"], cb["coverage"]) >= 0.75
+            )
+        ):
+            any_staff = True
+        if not (ca["non_staff"] and cb["non_staff"]):
+            all_non_staff = False
+
+    if any_staff:
+        return "職員"
+    if all_non_staff:
+        return "非職員"
+    return "判定不能"
+
+
+def needs_second_inference(rows, observations, *, mode="adaptive_v8"):
+    """Return True only when an additional VLM inference can resolve uncertainty."""
+    if not rows or len(observations) >= 2:
+        return False
+    if not observations:
+        return True
+    if mode == "single":
+        return False
+    if mode in ("two_frame", "legacy"):
+        return True
+    # adaptive_v8: only run a 2nd inference if 1st observation remained undecided.
+    return classify(rows, observations, mode=mode) == "判定不能"
 
 
 def metrics(frame, box):

@@ -41,23 +41,53 @@ RENYA_NEW_MODULES = {
     'hokuyo_voice.py': 'fbf98401bc14a7d9108dc6a397bd67588f3493a5',
     'map_switch_keepout.py': 'ff431460fafa613323878c0ffa5645042c7433e5',
 }
+RENYA_NUC_20261224_BLOB = 'ff121ccf026f2320be4fa2c39f70dc2e631fb81d'
+RENYA_REVIEWED_PROFILES = {
+    'd70f22d': {
+        'waypoint_follow.py': RENYA_NEW_BLOB,
+        **RENYA_NEW_MODULES,
+    },
+    'd70f22d-nuc-20261224': {
+        'waypoint_follow.py': RENYA_NUC_20261224_BLOB,
+        **RENYA_NEW_MODULES,
+        'navigation_guard.py': 'f8c9e4ff51842a62cf1d1e976f0e5d0109371591',
+        'waypoint_io.py': '0adb52f7d4bbc082bc7b54ab5d979d861f8ff6ca',
+    },
+}
+REVIEWED_SUPERVISED_PARENTS = frozenset(RENYA_REVIEWED_PROFILES)
 
 
 def _git_blob(data):
     return hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
 
 
-def reviewed_parent():
-    data = Path(renya.__file__).read_bytes()
+def verify_reviewed_parent_dir(parent_file, *, v4_opt_in=False):
+    parent_path = Path(parent_file).resolve()
+    data = parent_path.read_bytes()
     if hashlib.sha256(data).hexdigest() == RENYA_SHA256:
         return 'legacy'
-    if _git_blob(data) == RENYA_NEW_BLOB and os.environ.get('CARE_PATROL_RENYA_V4') == '1':
-        directory = Path(renya.__file__).resolve().parent
-        for filename, expected in RENYA_NEW_MODULES.items():
-            if _git_blob((directory / filename).read_bytes()) != expected:
+    if not v4_opt_in:
+        raise RuntimeError('unreviewed Renya Follower or missing isolated v4 opt-in')
+    wf_blob = _git_blob(data)
+    directory = parent_path.parent
+    for profile_name, expected_blobs in RENYA_REVIEWED_PROFILES.items():
+        if wf_blob != expected_blobs['waypoint_follow.py']:
+            continue
+        for filename, expected in expected_blobs.items():
+            if filename == 'waypoint_follow.py':
+                continue
+            mod_path = directory / filename
+            if not mod_path.is_file() or _git_blob(mod_path.read_bytes()) != expected:
                 raise RuntimeError(f'unreviewed latest Renya module: {filename}')
-        return 'd70f22d'
+        return profile_name
     raise RuntimeError('unreviewed Renya Follower or missing isolated v4 opt-in')
+
+
+def reviewed_parent():
+    return verify_reviewed_parent_dir(
+        renya.__file__,
+        v4_opt_in=(os.environ.get('CARE_PATROL_RENYA_V4') == '1'),
+    )
 
 
 class CarePatrolFollower(renya.WaypointFollower):
@@ -86,7 +116,7 @@ class CarePatrolFollower(renya.WaypointFollower):
         if rclpy.get_default_context().get_domain_id() != int(os.environ['ROS_DOMAIN_ID']):
             raise RuntimeError('ROS context domain differs from isolated environment')
         self.parent_version = reviewed_parent()
-        if supervised and self.parent_version != 'd70f22d':
+        if supervised and self.parent_version not in REVIEWED_SUPERVISED_PARENTS:
             raise RuntimeError('supervised mode requires pinned actual Renya')
         self.tf_stable_since = None
         self.tf_readiness_reason = ""
@@ -644,7 +674,9 @@ class CarePatrolFollower(renya.WaypointFollower):
         immediate = False
         if threshold is not None and self.phase == 'running':
             from corridor.policy import response
-            decision = response(data.get('corridor'), present, threshold, now-capture)
+            hold_mode = getattr(self, 'corridor_hold_mode', 'fault')
+            decision = response(data.get('corridor'), present, threshold, now-capture,
+                                hold_mode=hold_mode)
             if decision == 'fault' or (decision == 'stop' and self._native_busy()):
                 self._fault('corridor tracking or ranging evidence lost')
                 return
@@ -976,13 +1008,16 @@ def main():
     parser.add_argument('--supervised', action='store_true')
     parser.add_argument('--approve-existing-drive', action='store_true')
     parser.add_argument('--corridor-config')
+    parser.add_argument('--selection-json')
     args = parser.parse_args()
     threshold = None
     if args.corridor_config:
         if not args.supervised:
             parser.error('corridor requires supervised release')
-        from corridor.bridge import config, limit
-        threshold = limit(config(args.corridor_config))
+        from corridor.bridge import config_with_selection, limit
+        corridor_cfg = config_with_selection(args.corridor_config, args.selection_json)
+        threshold = limit(corridor_cfg)
+        corridor_hold_mode = corridor_cfg.get('hold_mode', 'fault')
     options = dict(start_index=args.start_index, switch_distance=args.switch_distance,
                    base_frame=args.base_frame)
     if args.supervised:
@@ -1026,6 +1061,14 @@ def main():
             ignore_terminal_map_change=args.ignore_terminal_map_change,
         )
         node.corridor_threshold = threshold
+        node.corridor_hold_mode = corridor_hold_mode if threshold is not None else 'fault'
+        if threshold is not None:
+            min_hold_timeout = max(
+                float(corridor_cfg.get('corridor_hold_timeout_s', 150.0)),
+                float(corridor_cfg.get('resume_wait_s', 60.0)) + 60.0,
+            )
+            if hasattr(node, 'person_search_timeout_sec'):
+                node.person_search_timeout_sec = max(float(node.person_search_timeout_sec), min_hold_timeout)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         while rclpy.ok() and not node._is_shutting_down():

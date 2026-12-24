@@ -110,7 +110,7 @@ def sources():
     }
 
 
-def audio(folder, cfg, rows, stop, update):
+def audio(folder, cfg, rows, stop, update, *, on_pcm=None):
     name = cfg["mic"]
     info = sources().get(name)
     if not info or info["mute"]:
@@ -166,7 +166,10 @@ def audio(folder, cfg, rows, stop, update):
                     block = tail + block
                     size = len(block) // stride * stride
                     tail = block[size:]
-                    w.writeframesraw(block[:size])
+                    chunk = block[:size]
+                    w.writeframesraw(chunk)
+                    if on_pcm is not None:
+                        on_pcm(chunk)
                     n += size // stride
                     update("録音", n / rate)
                     if shutil.disk_usage(folder).free < rec.GB:

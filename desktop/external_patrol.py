@@ -13,7 +13,7 @@ from tkinter import ttk, filedialog, messagebox
 import yaml
 
 from care_patrol_app import Session, RunState, LABELS, STATE, RENYA, HASHES, LAUNCHER
-from launcher.check_autonomy import route_plan, live_audit
+from launcher.check_autonomy import route_plan
 from launcher.start_review import commands, digest, require, supervise, verify_file
 
 # Only a separate site review may pin a release manifest. No GUI self-enrolment.
@@ -24,7 +24,13 @@ RELEASE = Path.home()/'.local/share/care_patrol/release'
 SOURCE = Path(__file__).resolve().parents[1]
 
 
-def selection(mp, route, loop):
+def live_audit(plan, expected_map, seconds):
+    from site_audit import live_audit_for_reviewed_parent
+    return live_audit_for_reviewed_parent(plan, expected_map, seconds)
+
+
+def selection(mp, route, loop, stop_target_m=1.0):
+    from corridor.policy import default_stop_config
     mp, route = Path(mp).resolve(strict=True), Path(route).resolve(strict=True)
     meta = yaml.safe_load(mp.read_text())
     require(isinstance(meta, dict) and isinstance(meta.get('image'), str), '地図YAMLを選択してください')
@@ -33,8 +39,10 @@ def selection(mp, route, loop):
     origin, scale = meta['origin'], meta['resolution']
     require(len(origin) == 3 and all(type(n) in (int, float) and math.isfinite(n)
                                     for n in [*origin, scale]) and scale > 0, '地図座標が不正です')
+    stop_cfg = default_stop_config(stop_target_m, distance_ref='bumper')
     plan = route_plan(route, 'to_pose', 1, 1., loop, 'robot/base_footprint', True)
-    return dict(map=str(mp), image=str(image), map_hash=digest(mp), image_hash=digest(image), plan=plan)
+    return dict(map=str(mp), image=str(image), map_hash=digest(mp), image_hash=digest(image),
+                plan=plan, stop_target_m=stop_cfg['target_m'], stop_distance_ref=stop_cfg['distance_ref'])
 
 
 def release_files(choice, root):
@@ -73,13 +81,13 @@ def worker(mode, out):
     choice = json.loads((out/'selection.json').read_text())
     plan = choice['plan']
     mp = Path(choice['map'])
-    require(selection(mp, plan['waypoints'], plan['loop']) == choice, '選択後にファイル変更あり')
+    require(selection(mp, plan['waypoints'], plan['loop'], stop_target_m=choice.get('stop_target_m', 1.0)) == choice, '選択後にファイル変更あり')
     report = live_audit(plan, mp, 5)
     if mode == 'audit' or report['release_gate'] is True:
         from site_audit import observe
         try:
             observe(report, choice)
-            report['checks']['files_unchanged'] = selection(mp, plan['waypoints'], plan['loop']) == choice
+            report['checks']['files_unchanged'] = selection(mp, plan['waypoints'], plan['loop'], stop_target_m=choice.get('stop_target_m', 1.0)) == choice
         except Exception as exc:
             report['checks']['site_observation'] = False
             report['site_error'] = str(exc)
@@ -96,21 +104,26 @@ def worker(mode, out):
             all(value is True for value in report['checks'].values()), '通常設定の接続監査未完了')
     root = RELEASE.resolve()
     cfg, paths = release_files(choice, root)
-    from care_patrol.thesis_follower import SUPERVISED_RELEASE_REVIEWED, reviewed_parent
-    require(SUPERVISED_RELEASE_REVIEWED is True and reviewed_parent() == 'd70f22d', '実機承認ゲートが閉じています')
+    from care_patrol.thesis_follower import (
+        REVIEWED_SUPERVISED_PARENTS, SUPERVISED_RELEASE_REVIEWED, reviewed_parent,
+    )
+    require(
+        SUPERVISED_RELEASE_REVIEWED is True and reviewed_parent() in REVIEWED_SUPERVISED_PARENTS,
+        '実機承認ゲートが閉じています',
+    )
     for key in ('thesis_follower', 'thesis_protocol', 'person_stop_guard', 'real_drive_evidence'):
         path = Path(importlib.util.find_spec('care_patrol.' + key).origin).resolve()
         require(path.is_relative_to(root/'install'), 'インストール元不一致')
         verify_file(path, cfg['sha256'][key])
     require(Path(cfg['camera_device']).is_char_device(), 'カメラ未接続')
-    require(selection(mp, plan['waypoints'], plan['loop']) == choice, '監査中に地図または経路が変更されました')
+    require(selection(mp, plan['waypoints'], plan['loop'], stop_target_m=choice.get('stop_target_m', 1.0)) == choice, '監査中に地図または経路が変更されました')
     corridor_path = cfg.get('corridor_config')
     if corridor_path:
-        from site_runtime import check_limits
-        from corridor.bridge import config
-        config(corridor_path)
-        require(check_limits(report['driver'], report['controller'], report['smoother']),
-                '介護低速の実効値が不一致')
+        from corridor.bridge import apply_gui_stop_distance, config
+        from corridor.policy import check_normal_nav2_limits
+        corridor_cfg = apply_gui_stop_distance(config(corridor_path), choice)
+        require(check_normal_nav2_limits(corridor_cfg, report['driver'], report['controller'], report['smoother']),
+                '通常Nav2・ドライバ安全設定とcorridor_configが不一致')
     if mode == 'audit':
         print('AUDIT_OK', flush=True)
         return 0
@@ -119,8 +132,9 @@ def worker(mode, out):
     f, c = commands(root, cfg, paths, out)
     os.environ['PYTHONPATH'] = str(paths['camera'].parent) + os.pathsep + os.environ.get('PYTHONPATH', '')
     if corridor_path:
-        f = [*f, '--corridor-config', corridor_path]
-        c = [*c, '--corridor-config', corridor_path]
+        sel_arg = str(out/'selection.json')
+        f = [*f, '--corridor-config', corridor_path, '--selection-json', sel_arg]
+        c = [*c, '--corridor-config', corridor_path, '--selection-json', sel_arg]
     return supervise(f, c, out)
 
 
@@ -171,6 +185,7 @@ class ExternalApp:
         for field, name in zip(self.fields, self.names):
             field.trace_add('write', lambda *_, f=field, n=name: n.set(Path(f.get()).name))
         self.loop = tk.BooleanVar()
+        self.stop_target_m = tk.DoubleVar(value=1.0)
         self.connection = tk.StringVar(value='ロボット・Nav2・地図　未確認')
         self.motion = tk.StringVar(value='人物検知　未接続')
         self.note = tk.StringVar(value='Launcher2の受動診断・通常Nav2を使用。走行未承認。RVizで自己位置を確認してください。')
@@ -189,6 +204,13 @@ class ExternalApp:
             btn = ttk.Radiobutton(box, text=label, variable=self.loop, value=bool(i), command=self.invalidate)
             btn.grid(row=3, column=i, sticky='w')
             self.options.append(btn)
+        stop_frame = ttk.Frame(box)
+        stop_frame.grid(row=3, column=2, sticky='e')
+        ttk.Label(stop_frame, text='停止距離(前端m)').pack(side='left')
+        stop_spin = ttk.Spinbox(stop_frame, from_=0.5, to=3.0, increment=0.1, width=5,
+                                textvariable=self.stop_target_m, command=self.invalidate)
+        stop_spin.pack(side='left', padx=(4, 0))
+        self.options.append(stop_spin)
         ttk.Label(box, textvariable=self.motion).grid(row=4, columnspan=3, sticky='w', pady=12)
         self.buttons = {}
         for i, (key, label, fn) in enumerate([
@@ -223,7 +245,7 @@ class ExternalApp:
             return
         try:
             require(all(f.get() for f in self.fields), '地図と経路を選択してください')
-            choice = selection(*(f.get() for f in self.fields), self.loop.get())
+            choice = selection(*(f.get() for f in self.fields), self.loop.get(), stop_target_m=self.stop_target_m.get())
             if mode == 'run':
                 require(choice == self.choice, '選択内容が変わりました。接続を再確認してください')
             self.choice = None

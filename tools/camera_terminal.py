@@ -154,6 +154,8 @@ class Camera(Node):
             self._publish_observation(result, now)
         if getattr(self, 'corridor', None):
             self.corridor.tick(status, monotonic())
+            if self.corridor.pending_resume_request() and not self.pending:
+                self.complete()
 
     def _publish_observation(self, result, now):
         seq, _, (packet, observation, _, _) = result
@@ -171,7 +173,7 @@ class Camera(Node):
         self._send('observation', event=event, sequence=seq, present=detected, capture=capture, **extra)
 
     def completion_blocker(self, latest, now):
-        if getattr(self, 'corridor', None) and self.corridor.audio.blocked():
+        if getattr(self, 'corridor', None) and self.corridor.audio.resume_blocked():
             return 'fault'
         if self.real_audit:
             return 'independent_stop_unverified'
@@ -316,12 +318,13 @@ def main():
     )
     parser.add_argument('--trial', choices=('mock', 'supervised'), default='mock')
     parser.add_argument('--corridor-config')
+    parser.add_argument('--selection-json')
     args = parser.parse_args()
     if args.corridor_config:
         if args.trial != 'supervised':
             parser.error('corridor requires supervised release')
-        from corridor.bridge import config, connect
-        cfg = config(args.corridor_config)
+        from corridor.bridge import config_with_selection, connect
+        cfg = config_with_selection(args.corridor_config, args.selection_json)
     supervised = args.trial == 'supervised'
     if args.terminal and not sys.stdin.isatty():
         parser.error("--terminal requires an interactive terminal")
@@ -488,7 +491,7 @@ def main():
                     report = camera.summary(end_reason, exit_acknowledged)
                 finally:
                     if camera.corridor:
-                        camera.corridor.audio.close()
+                        camera.corridor.close()
                     camera.destroy_node()
         finally:
             rclpy.try_shutdown()
