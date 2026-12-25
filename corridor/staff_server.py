@@ -27,6 +27,7 @@ import signal
 from socketserver import ThreadingMixIn
 import sqlite3
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -2137,15 +2138,72 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, robot_auth_token=Non
     return app
 
 
+_KNOWN_HTTP_METHODS = frozenset({'GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'DELETE', 'PATCH'})
+_KNOWN_ACCESS_LOG_PATHS = frozenset({
+    '/',
+    '/manifest.webmanifest',
+    '/sw.js',
+    '/icon-192.png',
+    '/icon-512.png',
+    '/api/health',
+    '/api/session',
+    '/api/logout',
+    '/api/notifications',
+    '/api/map',
+    '/api/map/image',
+    '/api/status',
+    '/api/resume',
+    '/api/resume/pending',
+})
+_RESUME_ACK_PATH_RE = re.compile(r'^/api/resume/\d+/ack$')
+
+
+def _sanitize_access_log_path(raw_path):
+    """Drop query/fragment completely and allowlist only known safe paths."""
+    path = str(raw_path or '').split('?', 1)[0].split('#', 1)[0]
+    if path in _KNOWN_ACCESS_LOG_PATHS:
+        return path
+    if path.startswith('/api/media/'):
+        return '/api/media/<redacted>'
+    if _RESUME_ACK_PATH_RE.fullmatch(path):
+        return '/api/resume/<id>/ack'
+    return '<other>'
+
+
+def _sanitize_log_token(val, default='-'):
+    raw = val.value if hasattr(val, 'value') else val
+    text = str(raw) if raw is not None else ''
+    return text if text.isdigit() else default
+
+
 class SanitizedWSGIRequestHandler(WSGIRequestHandler):
-    """WSGI request handler that redacts query tokens from access logs."""
+    """WSGI request handler that logs only timestamp, method, allowlisted path, and status without secrets."""
+
+    def _write_log_line(self, text):
+        stream = getattr(self, 'log_stream', None)
+        if stream is None:
+            stream = sys.stderr
+        if stream is not None:
+            ts = self.log_date_time_string()
+            stream.write(f'[{ts}] {text}\n')
+            flush = getattr(stream, 'flush', None)
+            if callable(flush):
+                flush()
+
+    def log_request(self, code='-', size='-'):
+        cmd = getattr(self, 'command', None)
+        method = cmd if cmd in _KNOWN_HTTP_METHODS else 'INVALID'
+        safe_path = _sanitize_access_log_path(getattr(self, 'path', ''))
+        safe_code = _sanitize_log_token(code)
+        safe_size = _sanitize_log_token(size)
+        self._write_log_line(f'"{method} {safe_path}" {safe_code} {safe_size}')
+
+    def log_error(self, format, *args):
+        safe_code = _sanitize_log_token(args[0]) if args else '-'
+        self._write_log_line(f'http_error code={safe_code}')
 
     def log_message(self, format, *args):
-        msg = format % args if args else str(format)
-        safe = _TOKEN_QUERY_RE.sub(r'\1[redacted]', msg)
-        sys_err = getattr(self, 'log_stream', None)
-        if sys_err is not None:
-            sys_err.write(f'{safe}\n')
+        self._write_log_line('http_event')
 
 
 class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):

@@ -3010,7 +3010,8 @@ def test_v15_p10_wsgi_threaded_server_notification_and_token_log_redaction(tmp_p
 
         logs = log_buf.getvalue()
         assert secret_tok not in logs
-        assert 'token=[redacted]' in logs
+        assert 'token=' not in logs
+        assert '"GET /api/notifications" 200' in logs
     finally:
         srv.shutdown()
         srv.server_close()
@@ -6199,3 +6200,158 @@ def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path, mon
     app.job = None
     app.close()
     assert app.root.destroyed is True
+
+
+def test_v19_4_2_sanitized_wsgi_access_log_stderr_flush_and_allowlist(tmp_path, monkeypatch):
+    """Verify SanitizedWSGIRequestHandler logs to sys.stderr with immediate flush, preserves explicit log_stream, strips entire queries, allowlists paths, and never leaks secrets even on malformed HTTP requests."""
+    import io as _io
+    import json as _json
+    import socket as _socket
+    import sys as _sys
+    import urllib.error as _uerr
+    import urllib.request as _ureq
+    from corridor.staff_server import (
+        SESSION_COOKIE_NAME,
+        SanitizedWSGIRequestHandler,
+        create_wsgi_app,
+    )
+
+    class _TrackingStream(_io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.flush_calls = 0
+
+        def flush(self):
+            self.flush_calls += 1
+            super().flush()
+
+    staff_tok = 'v1942-staff-secret-' + ('a' * 45)
+    robot_tok = 'v1942-robot-secret-' + ('b' * 45)
+    app = create_wsgi_app(
+        tmp_path / 'staff.db',
+        tmp_path / 'media',
+        auth_token=staff_tok,
+        robot_auth_token=robot_tok,
+        external_mode=True,
+    )
+
+    # 1. Default behavior: log_stream unset -> writes to sys.stderr with immediate flush.
+    stderr_stream = _TrackingStream()
+    monkeypatch.setattr(_sys, 'stderr', stderr_stream)
+    srv, th, base_url = _start_threaded_wsgi_test_server(app, handler_cls=SanitizedWSGIRequestHandler)
+    port = srv.server_address[1]
+    try:
+        with _ureq.urlopen(f'{base_url}/', timeout=3.0) as r:
+            assert r.status == 200
+        # Query keys AND values must be completely excluded.
+        with _ureq.urlopen(f'{base_url}/api/health?secret_qkey={staff_tok}&raw_qsecret', timeout=3.0) as r:
+            assert r.status == 200
+
+        login_req = _ureq.Request(
+            f'{base_url}/api/session',
+            data=_json.dumps({'token': staff_tok}).encode('utf-8'),
+            method='POST',
+            headers={
+                'Content-Type': 'application/json',
+                'X-Care-CSRF': '1',
+                'Origin': base_url,
+                'Sec-Fetch-Site': 'same-origin',
+            },
+        )
+        with _ureq.urlopen(login_req, timeout=3.0) as r:
+            assert r.status == 200
+            sc = r.headers.get('Set-Cookie', '')
+        assert sc.startswith(f'{SESSION_COOKIE_NAME}=')
+        cookie_pair = sc.split(';', 1)[0]
+        cookie_val = cookie_pair.split('=', 1)[1]
+
+        notif_req = _ureq.Request(f'{base_url}/api/notifications', headers={'Cookie': cookie_pair})
+        with _ureq.urlopen(notif_req, timeout=3.0) as r:
+            assert r.status == 200
+
+        # Unknown path containing a secret must be logged as <other>.
+        unknown_req = _ureq.Request(f'{base_url}/secret-path-leak-999', headers={'Cookie': cookie_pair})
+        try:
+            _ureq.urlopen(unknown_req, timeout=3.0)
+            raise AssertionError('Expected 404 for unknown path')
+        except _uerr.HTTPError as exc:
+            assert exc.code == 404
+
+        # Media path must be redacted to /api/media/<redacted>.
+        media_req = _ureq.Request(f'{base_url}/api/media/secretfilename123.jpg', headers={'Cookie': cookie_pair})
+        try:
+            _ureq.urlopen(media_req, timeout=3.0)
+            raise AssertionError('Expected 400/404 for unknown media')
+        except _uerr.HTTPError as exc:
+            assert exc.code in (400, 404)
+
+        # Robot token rejected on staff endpoint (401).
+        bad_req = _ureq.Request(f'{base_url}/api/status', headers={'X-Care-Token': robot_tok})
+        try:
+            _ureq.urlopen(bad_req, timeout=3.0)
+            raise AssertionError('Expected 401 for robot token on staff endpoint')
+        except _uerr.HTTPError as exc:
+            assert exc.code == 401
+
+        # Malformed raw HTTP request containing secrets & control characters must not leak into error/access logs.
+        with _socket.create_connection(('127.0.0.1', port), timeout=3.0) as sock:
+            sock.sendall(b'MALFORMED_SECRET_CMD /raw_secret_path?raw_q=raw_secret_val\r\n\r\n')
+            sock.recv(1024)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+    stderr_logs = stderr_stream.getvalue()
+    assert stderr_stream.flush_calls >= 8
+    assert '"GET /" 200' in stderr_logs
+    assert '"GET /api/health" 200' in stderr_logs
+    assert '"POST /api/session" 200' in stderr_logs
+    assert '"GET /api/notifications" 200' in stderr_logs
+    assert '"GET <other>" 404' in stderr_logs
+    assert '"GET /api/media/<redacted>"' in stderr_logs
+    assert '"GET /api/status" 401' in stderr_logs
+    assert 'http_error code=400' in stderr_logs
+    for secret in (
+        staff_tok, robot_tok, cookie_val, SESSION_COOKIE_NAME,
+        'secret_qkey', 'raw_qsecret', 'secret-path-leak-999', 'secretfilename123',
+        'MALFORMED_SECRET_CMD', 'raw_secret_path', 'raw_q', 'raw_secret_val', '?',
+    ):
+        assert secret not in stderr_logs
+    for line in [ln for ln in stderr_logs.splitlines() if ln.strip()]:
+        assert line.startswith('[') and '] ' in line
+
+    # 2. Explicit log_stream on subclass preserves isolated stream behavior without writing to stderr.
+    custom_stream = _TrackingStream()
+
+    class _CustomLogHandler(SanitizedWSGIRequestHandler):
+        log_stream = custom_stream
+
+    stderr_before = stderr_stream.getvalue()
+    srv2, th2, base_url2 = _start_threaded_wsgi_test_server(app, handler_cls=_CustomLogHandler)
+    try:
+        with _ureq.urlopen(f'{base_url2}/api/health?token={staff_tok}', timeout=3.0) as r:
+            assert r.status == 200
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        th2.join(timeout=3.0)
+
+    custom_logs = custom_stream.getvalue()
+    assert custom_stream.flush_calls >= 1
+    assert '"GET /api/health" 200' in custom_logs
+    assert staff_tok not in custom_logs
+    assert 'token=' not in custom_logs
+    assert stderr_stream.getvalue() == stderr_before
+
+    # 3. Direct log_message() call never outputs raw secrets or control characters.
+    direct_stream = _TrackingStream()
+    dummy = object.__new__(SanitizedWSGIRequestHandler)
+    dummy.log_stream = direct_stream
+    dummy.log_message('raw %s', f'DIRECT_SECRET\r\n{staff_tok}\x1b[31m')
+    direct_logs = direct_stream.getvalue()
+    assert direct_stream.flush_calls == 1
+    assert 'http_event' in direct_logs
+    assert 'DIRECT_SECRET' not in direct_logs
+    assert staff_tok not in direct_logs
+    assert '\x1b' not in direct_logs
