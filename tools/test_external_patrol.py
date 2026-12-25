@@ -89,16 +89,28 @@ def test_window_without_ros(tmp_path, monkeypatch):
 
 def test_gate_closed_saves_audit_and_never_supervises(tmp_path, monkeypatch):
     import json
-    choice = dict(map='a', plan=dict(waypoints='b', loop=False))
-    (tmp_path/'selection.json').write_text(json.dumps(choice))
-    monkeypatch.setattr(ui, 'selection', lambda *a: choice)
     report = dict(release_gate=False, checks=dict(fresh_stationary_diagnostics=True,
                   lifecycle_active=True, map_parameter_matches=True))
-    monkeypatch.setattr(ui, 'live_audit', lambda *a: report)
-    monkeypatch.setattr(ui, 'supervise', lambda *a: pytest.fail('unexpected process start'))
-    with pytest.raises(ValueError, match='承認ゲート'):
-        ui.worker('run', tmp_path)
-    assert json.loads((tmp_path/'audit.json').read_text()) == report
+    monkeypatch.setattr(ui, 'live_audit', lambda *a, **kw: report)
+    monkeypatch.setattr(ui, 'supervise', lambda *a, **kw: pytest.fail('unexpected process start'))
+    for case, choice, expected_stop in (
+        ('default', dict(map='a', plan=dict(waypoints='b', loop=False)), 1.0),
+        ('explicit', dict(map='a', plan=dict(waypoints='b', loop=False), stop_target_m=1.25), 1.25),
+    ):
+        out = tmp_path/case
+        out.mkdir()
+        (out/'selection.json').write_text(json.dumps(choice))
+        seen = []
+
+        def fake_selection(mp, route, loop, stop_target_m=1.0):
+            seen.append((mp, route, loop, stop_target_m))
+            return choice
+
+        monkeypatch.setattr(ui, 'selection', fake_selection)
+        with pytest.raises(ValueError, match='承認ゲート'):
+            ui.worker('run', out)
+        assert seen == [(Path('a'), 'b', False, expected_stop)]
+        assert json.loads((out/'audit.json').read_text()) == report
 
 
 def test_manual_only_when_clear_and_fresh():

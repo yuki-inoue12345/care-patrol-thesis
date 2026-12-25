@@ -5994,20 +5994,22 @@ def test_v19_3_staff_qr_payload_decode_matches_invite_url_and_blocks_stopped_sta
         staff_qr.prepare_staff_qr_payload(ctl_path=ctl_path, extra_args=extra)
 
 
-def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
-    """Verify GUI staff QR dialog labels, high-contrast canvas, explicit-only clipboard copy, error handling, and zero interference with patrol/stop state using a headless mock Tk harness."""
+def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path, monkeypatch):
+    """Verify care_patrol_app.main() routes --external-base to ExternalApp, ExternalApp displays the staff QR button/dialog with explicit-only clipboard copy and error handling, and QR open/close/parent-close never interfere with patrol or stop state."""
     import importlib.util as _ilu
     from pathlib import Path as _Path
+    import sys as _sys
+    import types as _types
     from desktop.staff_qr import StaffQRError, encode_qr_matrix
 
-    app_path = _Path(__file__).resolve().parents[1] / 'desktop/care_patrol_app.py'
-    spec = _ilu.spec_from_file_location('care_patrol_app_v193_check', app_path)
-    mod = _ilu.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    repo_root = _Path(__file__).resolve().parents[1]
+    desktop_dir = repo_root / 'desktop'
+    monkeypatch.syspath_prepend(str(desktop_dir))
 
-    # Headless mock Tk/Ttk objects to verify exact dialog behavior without X11
+    # Headless mock Tk/Ttk harness (works with or without X11 / real tkinter)
     created_wins = []
     errors_shown = []
+    root_widgets = []
 
     class _FakeVar:
         def __init__(self, value=''):
@@ -6016,6 +6018,8 @@ def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
             self.v = v
         def get(self):
             return self.v
+        def trace_add(self, *_a, **_kw):
+            pass
 
     class _FakeWidget:
         def __init__(self, kind, parent=None, **kw):
@@ -6023,14 +6027,34 @@ def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
             self.parent = parent
             self.kw = dict(kw)
             self.packed = False
+            self.grid_kw = None
             self.rects = []
         def pack(self, **_kw):
             self.packed = True
             return self
+        def grid(self, **kw):
+            self.grid_kw = dict(kw)
+            return self
+        def columnconfigure(self, *_a, **_kw):
+            pass
         def configure(self, **kw):
             self.kw.update(kw)
         def create_rectangle(self, x0, y0, x1, y1, **kw):
             self.rects.append((x0, y0, x1, y1, kw))
+
+    class _FakeRoot(_FakeWidget):
+        def __init__(self):
+            super().__init__('Tk', None)
+            self.title_text = ''
+            self.destroyed = False
+            self.protocols = {}
+            self.after_calls = []
+            self.mainloop_called = False
+        def title(self, t): self.title_text = t
+        def protocol(self, name, fn): self.protocols[name] = fn
+        def after(self, ms, fn): self.after_calls.append((ms, fn))
+        def mainloop(self): self.mainloop_called = True
+        def destroy(self): self.destroyed = True
 
     class _FakeToplevel(_FakeWidget):
         def __init__(self, parent=None):
@@ -6055,47 +6079,91 @@ def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
     def _rec(kind):
         def _factory(parent=None, **kw):
             w = _FakeWidget(kind, parent, **kw)
-            if created_wins:
+            if created_wins and not created_wins[-1].destroyed:
                 created_wins[-1].widgets.append(w)
+            else:
+                root_widgets.append(w)
             return w
         return _factory
 
-    fake_tk = type('TK', (), {
-        'Toplevel': _FakeToplevel,
-        'Canvas': staticmethod(_rec('Canvas')),
-        'StringVar': _FakeVar,
-    })()
-    fake_ttk = type('TTK', (), {
-        'Frame': staticmethod(_rec('Frame')),
-        'Label': staticmethod(_rec('Label')),
-        'Button': staticmethod(_rec('Button')),
-    })()
-    fake_mb = type('MB', (), {
-        'showerror': staticmethod(lambda title, msg, **_kw: errors_shown.append((title, msg))),
-    })()
+    fake_ttk = _types.ModuleType('tkinter.ttk')
+    for _k in ('Frame', 'Label', 'Button', 'Entry', 'Radiobutton', 'Spinbox'):
+        setattr(fake_ttk, _k, _rec(_k))
+    fake_fd = _types.ModuleType('tkinter.filedialog')
+    fake_fd.askopenfilename = lambda **_kw: ''
+    fake_mb = _types.ModuleType('tkinter.messagebox')
+    fake_mb.showerror = lambda title, msg, **_kw: errors_shown.append((title, msg))
+    fake_mb.askyesno = lambda *_a, **_kw: False
+    fake_mb.showinfo = lambda *_a, **_kw: None
 
-    # Create a minimal App instance without calling real Tk()
-    app = object.__new__(mod.App)
-    app.external_base = True
-    app.tk = fake_tk
-    app.ttk = fake_ttk
-    app.mb = fake_mb
-    app.root = _FakeWidget('Root')
-    app.qrbtn = _FakeWidget('Button')
-    app._qr_win = None
+    fake_tk = _types.ModuleType('tkinter')
+    fake_tk.Tk = _FakeRoot
+    fake_tk.Toplevel = _FakeToplevel
+    fake_tk.Canvas = _rec('Canvas')
+    fake_tk.StringVar = _FakeVar
+    fake_tk.BooleanVar = _FakeVar
+    fake_tk.DoubleVar = _FakeVar
+    fake_tk.ttk = fake_ttk
+    fake_tk.filedialog = fake_fd
+    fake_tk.messagebox = fake_mb
+
+    monkeypatch.setitem(_sys.modules, 'tkinter', fake_tk)
+    monkeypatch.setitem(_sys.modules, 'tkinter.ttk', fake_ttk)
+    monkeypatch.setitem(_sys.modules, 'tkinter.filedialog', fake_fd)
+    monkeypatch.setitem(_sys.modules, 'tkinter.messagebox', fake_mb)
+
+    # Load real care_patrol_app and external_patrol fresh against headless tkinter
+    monkeypatch.delitem(_sys.modules, 'care_patrol_app', raising=False)
+    monkeypatch.delitem(_sys.modules, 'external_patrol', raising=False)
+
+    app_spec = _ilu.spec_from_file_location('care_patrol_app', desktop_dir / 'care_patrol_app.py')
+    app_mod = _ilu.module_from_spec(app_spec)
+    _sys.modules['care_patrol_app'] = app_mod
+    app_spec.loader.exec_module(app_mod)
+    assert not hasattr(app_mod, 'App')
+
+    ext_spec = _ilu.spec_from_file_location('external_patrol', desktop_dir / 'external_patrol.py')
+    ext_mod = _ilu.module_from_spec(ext_spec)
+    _sys.modules['external_patrol'] = ext_mod
+    ext_spec.loader.exec_module(ext_mod)
+
+    # Safety gates in external_patrol must remain strictly closed
+    assert ext_mod.APPROVED == frozenset()
+    assert ext_mod.NORMAL_SPEED_REVIEWED is False
+
+    # 1. Verify care_patrol_app.main() routes --external-base (and default) to ExternalApp, NOT old App.
+    launched = []
+    monkeypatch.setattr(app_mod, 'STATE', tmp_path / 'state')
+    orig_ext_cls = ext_mod.ExternalApp
+    def _spy_ext(root):
+        inst = orig_ext_cls(root)
+        launched.append(inst)
+        return inst
+    monkeypatch.setattr(ext_mod, 'ExternalApp', _spy_ext)
+    for argv in (['care_patrol_app.py'], ['care_patrol_app.py', '--external-base']):
+        monkeypatch.setattr(_sys, 'argv', argv)
+        assert app_mod.main() == 0
+    assert len(launched) == 2
+    monkeypatch.setattr(_sys, 'argv', ['care_patrol_app.py', '--legacy-trial'])
+    with pytest.raises(SystemExit) as exc_legacy:
+        app_mod.main()
+    assert exc_legacy.value.code == 2
+
+    # 2. Verify ExternalApp layout: QR button added in row 10 without altering existing 6 buttons.
+    app = launched[-1]
+    assert set(app.buttons.keys()) == {'audit', 'run', 'logs', 'p', 'resume', 'q'}
+    assert app.qrbtn.kw.get('text') == '職員用QRコード'
+    assert app.qrbtn.packed is True
+
+    # 3. Error path -> shows error dialog, does NOT open QR window, re-enables button.
     app._qr_loading = True
-    app.job = 'mock-running-patrol'
-    app.base = None
-    app.unclean = False
-
-    # 1. Error path -> shows error dialog, does NOT open QR window, re-enables button.
     app._on_staff_qr_ready(None, None, StaffQRError('通知スタックが起動していません。'))
     assert app._qr_loading is False
     assert app.qrbtn.kw.get('state') == 'normal'
     assert len(created_wins) == 0
     assert len(errors_shown) == 1 and '起動していません' in errors_shown[0][1]
 
-    # 2. Success path -> opens QR window with required labels, high-contrast canvas, explicit-only copy.
+    # 4. Success path -> opens QR window on ExternalApp with required labels, high-contrast canvas, explicit-only copy.
     invite_url = 'https://koko-care.tail68290e.ts.net/#invite=' + 'a' * 64
     mat = encode_qr_matrix(invite_url)
     app._on_staff_qr_ready(invite_url, mat, None)
@@ -6115,13 +6183,19 @@ def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
     buttons = {w.kw.get('text'): w.kw.get('command') for w in win.widgets if w.kind == 'Button'}
     assert '招待リンクをコピー' in buttons and '閉じる' in buttons
 
-    # 3. Explicit copy button copies exact invite URL.
+    # 5. Explicit copy button copies exact invite URL.
     buttons['招待リンクをコピー']()
     assert win.clipboard == [invite_url]
 
-    # 4. Closing QR window destroys only QR window and does NOT affect patrol job or main GUI state.
+    # 6. Closing QR window destroys only QR window and does NOT affect patrol job or parent GUI.
+    app.job = 'mock-running-patrol'
     buttons['閉じる']()
     assert win.destroyed is True
     assert app._qr_win is None
     assert app.job == 'mock-running-patrol'
-    assert app.unclean is False
+    assert app.root.destroyed is False
+
+    # 7. Closing parent ExternalApp when idle destroys root cleanly (allowing staff_notify_ctl auto-stop).
+    app.job = None
+    app.close()
+    assert app.root.destroyed is True

@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -180,6 +181,8 @@ class ExternalApp:
         self.events = queue.Queue()
         self.job = self.choice = self.status = None
         self.blocked = self.audit_ok = self.exiting = False
+        self._qr_win = None
+        self._qr_loading = False
         self.fields = [tk.StringVar(), tk.StringVar()]
         self.names = [tk.StringVar(), tk.StringVar()]
         for field, name in zip(self.fields, self.names):
@@ -225,6 +228,10 @@ class ExternalApp:
         self.corridor = tk.StringVar()
         ttk.Label(box, textvariable=self.corridor, wraplength=550).grid(row=9, columnspan=3, sticky='w')
         ttk.Label(box, textvariable=self.detail, wraplength=550).grid(row=8, columnspan=3, sticky='w')
+        qr_row = ttk.Frame(box)
+        qr_row.grid(row=10, columnspan=3, sticky='ew', pady=(10, 0))
+        self.qrbtn = ttk.Button(qr_row, text='職員用QRコード', command=self.open_staff_qr)
+        self.qrbtn.pack(side='right')
         self.tick()
 
     def invalidate(self):
@@ -293,6 +300,111 @@ class ExternalApp:
             else:
                 self.job.abort()
             self.note.set('終了確認中。独立停止を維持してください。')
+
+    def _load_staff_qr_module(self):
+        repo_root = str(SOURCE)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from desktop import staff_qr
+        return staff_qr
+
+    def open_staff_qr(self):
+        if self._qr_win is not None:
+            try:
+                if self._qr_win.winfo_exists():
+                    self._qr_win.lift()
+                    self._qr_win.focus_force()
+                    return
+            except Exception:
+                self._qr_win = None
+        if self._qr_loading:
+            return
+        self._qr_loading = True
+        try:
+            self.qrbtn.configure(state='disabled')
+        except Exception:
+            pass
+
+        def _worker():
+            url = None
+            matrix = None
+            err = None
+            try:
+                mod = self._load_staff_qr_module()
+                url, matrix = mod.prepare_staff_qr_payload(ctl_path=SOURCE / 'tools' / 'staff_notify_ctl.py')
+            except Exception as exc:
+                err = exc
+            try:
+                self.root.after(0, lambda: self._on_staff_qr_ready(url, matrix, err))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_staff_qr_ready(self, invite_url, matrix, err):
+        self._qr_loading = False
+        try:
+            self.qrbtn.configure(state='normal')
+        except Exception:
+            pass
+        if err is not None:
+            messagebox.showerror('職員用QRコード', str(err), parent=self.root)
+            return
+        self._show_staff_qr_window(invite_url, matrix)
+
+    def _show_staff_qr_window(self, invite_url, matrix):
+        holder = {'url': invite_url}
+        win = tk.Toplevel(self.root)
+        self._qr_win = win
+        win.title('職員用QRコード')
+        win.resizable(False, False)
+        box = ttk.Frame(win, padding=18)
+        box.pack(fill='both', expand=True)
+
+        n = len(matrix)
+        quiet = 4
+        mod_px = max(4, min(8, 360 // (n + 2 * quiet)))
+        canvas_px = (n + 2 * quiet) * mod_px
+        cv = tk.Canvas(box, width=canvas_px, height=canvas_px, bg='#FFFFFF', highlightthickness=1, highlightbackground='#CCCCCC')
+        cv.pack(pady=(0, 12))
+        for r, row_bits in enumerate(matrix):
+            y0 = (r + quiet) * mod_px
+            y1 = y0 + mod_px
+            for c, dark in enumerate(row_bits):
+                if dark:
+                    x0 = (c + quiet) * mod_px
+                    cv.create_rectangle(x0, y0, x0 + mod_px, y1, fill='#000000', outline='')
+
+        ttk.Label(box, text='スマートフォンのカメラで読み取ってください', font=('Sans', 12, 'bold')).pack(pady=(0, 4))
+        copy_msg = tk.StringVar(value='※ 職員専用の秘密リンクです（外部共有禁止）')
+        ttk.Label(box, textvariable=copy_msg, foreground='#555555').pack(pady=(0, 12))
+
+        def _copy_invite():
+            u = holder.get('url')
+            if not u:
+                return
+            win.clipboard_clear()
+            win.clipboard_append(u)
+            try:
+                win.update()
+            except Exception:
+                pass
+            copy_msg.set('招待リンクをクリップボードにコピーしました')
+
+        def _close_qr():
+            holder['url'] = None
+            if self._qr_win is win:
+                self._qr_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        btn_row = ttk.Frame(box)
+        btn_row.pack(fill='x')
+        ttk.Button(btn_row, text='招待リンクをコピー', command=_copy_invite).pack(side='left', fill='x', expand=True, padx=(0, 6))
+        ttk.Button(btn_row, text='閉じる', command=_close_qr).pack(side='left', fill='x', expand=True, padx=(6, 0))
+        win.protocol('WM_DELETE_WINDOW', _close_qr)
 
     def close(self):
         if self.job:
