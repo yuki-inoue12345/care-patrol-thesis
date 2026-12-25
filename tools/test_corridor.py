@@ -3965,3 +3965,174 @@ def test_v16_external_patrol_wiring_preserves_hashes_and_four_gates():
     tf_src = (repo_root / 'src/care_patrol/care_patrol/thesis_follower.py').read_text(encoding='utf-8')
     assert 'REVIEWED = frozenset()' in br_src
     assert 'SUPERVISED_RELEASE_REVIEWED = False' in tf_src
+
+
+def test_v17_staff_server_audio_playback_preserved_across_polls_and_new_arrival():
+    """SMARTPHONE_HTML MUST NOT replace #latest/#history via innerHTML on 3s polls and MUST keep playing/paused audio intact."""
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _subprocess
+    from corridor.staff_server import SMARTPHONE_HTML
+
+    assert 'setInterval(pollAll, 3000);' in SMARTPHONE_HTML
+    assert "document.getElementById('latest').innerHTML =" not in SMARTPHONE_HTML
+    assert "document.getElementById('history').innerHTML =" not in SMARTPHONE_HTML
+    assert 'reconcileNotifications(' in SMARTPHONE_HTML
+    assert 'moveCardPreservingPausedTime(' in SMARTPHONE_HTML
+
+    node_bin = _shutil.which('node')
+    if not node_bin:
+        return
+    m = _re.search(r'<script>([\s\S]*?)</script>', SMARTPHONE_HTML)
+    assert m is not None
+    harness = r"""
+const vm = require('vm');
+const scriptSrc = process.argv[1];
+class NodeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null;
+    this.dataset = {}; this.className = ''; this.attrs = {}; this._innerHTML = ''; this._textContent = '';
+    this.classList = {_set: new Set(), add(c){this._set.add(c);}, toggle(c,v){v?this._set.add(c):this._set.delete(c);}};
+    this.listeners = {}; this.paused = true; this.ended = false; this.currentTime = 0; this.duration = 21.0; this.readyState = 4;
+    this.interruptedCount = 0;
+  }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  get textContent() { return this._textContent; }
+  set textContent(v) { this._textContent = String(v); }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(v) { for (const c of this.children) this._onDetach(c); this.children = []; this._innerHTML = String(v); }
+  _onDetach(n) {
+    if (n.tagName === 'AUDIO') {
+      if (!n.paused && !n.ended) { n.paused = true; n.interruptedCount++; }
+      else if (n.paused) { n.currentTime = 0; }
+    }
+    for (const c of n.children) this._onDetach(c);
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(ev, fn, opts) { (this.listeners[ev] ||= []).push({fn, once: Boolean(opts && opts.once)}); }
+  dispatchEvent(ev) { const l = this.listeners[ev] || []; this.listeners[ev] = l.filter(x => !x.once); for (const x of l) x.fn(); }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.children.push(c); return c; }
+  append(...ns) { for (const n of ns) this.appendChild(n); }
+  insertBefore(c, r) {
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    const i = r ? this.children.indexOf(r) : -1;
+    if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this._onDetach(c); this.children.splice(i, 1); c.parentNode = null; } return c; }
+  querySelector(s) {
+    if (s === 'audio') { if (this.tagName === 'AUDIO') return this; for (const c of this.children) { const f = c.querySelector('audio'); if (f) return f; } return null; }
+    if (s === ':scope > .empty-placeholder') return this.children.find(c => c.className.includes('empty-placeholder')) || null;
+    return null;
+  }
+}
+const els = {'token-input': Object.assign(new NodeEl('input'), {value: ''}), 'robot-status': new NodeEl('span'), 'latest': new NodeEl('div'), 'history': new NodeEl('div')};
+const items = [{id: 1, encounter_id: 'enc-1', notification_type: 'normal', fall_suspect: false, detected_at_iso: '2026-12-25T06:00:00Z', person_count: 1, position: {x: 1, y: 2}, staff_image_url: '/api/media/a.png', image_status: 'ok', audio_url: '/api/media/long21.wav', audio_status: 'ok', map_pixel: null}];
+const resumes = [];
+const ctx = {
+  console, Map, Set, Array, Object, String, Number, Boolean, JSON, encodeURIComponent,
+  sessionStorage: {_d: {care_token: 'tok'}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}},
+  document: {getElementById(id){return els[id]||null;}, createElement(t){return new NodeEl(t);}},
+  alert() {}, setInterval(fn, ms) { ctx._ms = ms; return 1; },
+  async fetch(url, opts) {
+    if (url === '/api/map') return {ok: true, async json(){ return {available: false}; }};
+    if (url === '/api/status') return {ok: true, async json(){ return {phase: 'held', connection_state: 'connected', stale: false, display_status: '停止中'}; }};
+    if (url === '/api/notifications') return {ok: true, async json(){ return {notifications: JSON.parse(JSON.stringify(items))}; }};
+    if (url === '/api/resume') { resumes.push(JSON.parse(opts.body)); return {ok: true, status: 201, async json(){ return {accepted: true}; }}; }
+    throw new Error(url);
+  }
+};
+vm.createContext(ctx);
+vm.runInContext(scriptSrc, ctx);
+(async () => {
+  await ctx.pollAll();
+  if (ctx._ms !== 3000) throw new Error('interval');
+  const c1 = els['latest'].children[0], a1 = c1.querySelector('audio');
+  a1.paused = false; a1.ended = false;
+  for (let i = 0; i < 4; i++) { a1.currentTime += 3.0; await ctx.pollAll(); if (a1.interruptedCount || a1.paused) throw new Error('poll interrupted'); }
+  items.unshift({id: 2, encounter_id: 'enc-2', notification_type: 'fall_suspect', fall_suspect: true, detected_at_iso: '2026-12-25T06:00:15Z', person_count: 1, position: {x: 3, y: 4}, staff_image_url: '/api/media/b.png', image_status: 'ok', audio_url: '/api/media/short.wav', audio_status: 'ok', map_pixel: null});
+  a1.currentTime = 15.0; await ctx.pollAll();
+  if (!els['latest'].children[0].className.includes('fall')) throw new Error('fall not latest');
+  if (a1.interruptedCount || a1.paused || els['latest'].children[1] !== c1) throw new Error('new arrival interrupted');
+  a1.currentTime = 21.0; await ctx.pollAll();
+  if (a1.interruptedCount || a1.paused) throw new Error('late poll interrupted');
+  a1.paused = true; a1.ended = true; a1.dispatchEvent('ended');
+  if (els['latest'].children.length !== 1 || els['history'].children[0] !== c1) throw new Error('ended move failed');
+  a1.ended = false; a1.currentTime = 9.5; a1.paused = true;
+  await ctx.pollAll(); await ctx.pollAll();
+  if (!a1.paused || a1.currentTime !== 9.5) throw new Error('paused history reset');
+  const c2 = els['latest'].children[0], a2 = c2.querySelector('audio');
+  a2.currentTime = 2.5; a2.paused = true;
+  items.unshift({id: 3, encounter_id: 'enc-3', notification_type: 'normal', fall_suspect: false, detected_at_iso: '2026-12-25T06:00:25Z', person_count: 1, position: {x: 5, y: 6}, staff_image_url: null, image_status: 'not_applicable', audio_url: null, audio_status: 'not_applicable', map_pixel: null});
+  await ctx.pollAll();
+  if (els['history'].children[0] !== c2 || !a2.paused || a2.currentTime !== 2.5) throw new Error('paused latest lost');
+  await ctx.requestResume('enc-3');
+  if (resumes.length !== 1 || resumes[0].encounter_id !== 'enc-3') throw new Error('resume failed');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    res = _subprocess.run([node_bin, '-e', harness, m.group(1)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_v17_staff_server_media_range_seek_support(tmp_path):
+    """Media endpoint MUST advertise Accept-Ranges: bytes and return 206 Partial Content for audio seeking."""
+    import http.client as _hc
+    import io as _io
+    import json as _json
+    import wave as _wave
+    from corridor.notify import HttpStaffNotifier, build_staff_notification
+
+    tok = 'v17-range-token'
+    wav = tmp_path / 'seek_test.wav'
+    buf = _io.BytesIO()
+    with _wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b'\x00\x01' * 24000)
+    raw_wav = buf.getvalue()
+    wav.write_bytes(raw_wav)
+
+    httpd, thread, _store, base_url = _start_local_staff_server(tmp_path / 'srv', auth_token=tok)
+    try:
+        notifier = HttpStaffNotifier(f'{base_url}/api/notifications', auth_token=tok)
+        payload, _ = build_staff_notification(
+            encounter_id='enc-seek-1', notification_type='normal',
+            staff_image_path=None, raw_image_path=None, audio_status='ok', audio_path=str(wav),
+        )
+        sent = notifier.send(payload, attachments={'audio_path': str(wav)})
+        assert sent['accepted'] is True and 'audio' in sent['files_sent']
+
+        host_port = base_url.split('://', 1)[1]
+        conn = _hc.HTTPConnection(host_port, timeout=5)
+        try:
+            conn.request('GET', '/api/notifications', headers={'X-Care-Token': tok})
+            items = _json.loads(conn.getresponse().read().decode('utf-8'))['notifications']
+            aurl = items[0]['audio_url']
+            assert aurl
+
+            conn.request('GET', f'{aurl}?token={tok}')
+            r_full = conn.getresponse()
+            body_full = r_full.read()
+            assert r_full.status == 200
+            assert r_full.getheader('Accept-Ranges') == 'bytes'
+            assert body_full == raw_wav
+
+            conn.request('GET', f'{aurl}?token={tok}', headers={'Range': 'bytes=100-199'})
+            r_part = conn.getresponse()
+            body_part = r_part.read()
+            assert r_part.status == 206
+            assert r_part.getheader('Content-Range') == f'bytes 100-199/{len(raw_wav)}'
+            assert body_part == raw_wav[100:200]
+        finally:
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2.0)

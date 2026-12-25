@@ -636,6 +636,8 @@ SMARTPHONE_HTML = """<!DOCTYPE html>
 <script>
 let authToken = sessionStorage.getItem('care_token') || '';
 let mapMeta = null;
+let lastItems = [];
+const cardStore = new Map();
 document.getElementById('token-input').value = authToken;
 function saveToken() {
   authToken = document.getElementById('token-input').value.trim();
@@ -657,10 +659,19 @@ async function requestResume(encId) {
   const data = await res.json();
   alert(res.ok ? (data.note || '再開要求を送信しました') : ('再開要求失敗: ' + (data.error || res.status)));
 }
-function renderCard(item, isLatest) {
-  const isFall = item.fall_suspect || item.notification_type === 'fall_suspect';
+function itemKey(item) {
+  return String(item.id != null ? item.id : item.encounter_id);
+}
+function isAudioPlaying(cardEl) {
+  const audio = cardEl ? cardEl.querySelector('audio') : null;
+  return Boolean(audio && !audio.paused && !audio.ended);
+}
+function buildCardParts(item, isLatest) {
+  const isFall = Boolean(item.fall_suspect || item.notification_type === 'fall_suspect');
   const badge = isFall ? '<span class="badge fall">転倒疑い・優先通知</span>' : '<span class="badge normal">通常見守り通知</span>';
   const posText = item.position ? `x=${item.position.x.toFixed(2)}m, y=${item.position.y.toFixed(2)}m` : '位置取得不能';
+  const headHtml = `${badge} <span class="meta">ID: ${escapeHtml(item.encounter_id)}</span>`;
+  const metaHtml = `発見時刻: ${escapeHtml(item.detected_at_iso)} / 人数: ${escapeHtml(item.person_count)}名 / 位置: ${escapeHtml(posText)}`;
   let imgHtml = '';
   if (item.staff_image_url) {
     imgHtml = `<img class="person" src="${item.staff_image_url}?token=${encodeURIComponent(authToken)}" alt="人物画像">`;
@@ -668,11 +679,10 @@ function renderCard(item, isLatest) {
     const imgReason = item.image_error_message || item.image_error || '職員向け画像を取得できませんでした。';
     imgHtml = `<div class="meta media-missing">画像なし: ${escapeHtml(imgReason)}</div>`;
   }
-  let audioHtml = '';
-  if (item.audio_url) {
-    audioHtml = `<audio controls src="${item.audio_url}?token=${encodeURIComponent(authToken)}"></audio>`;
-  } else if (item.audio_status && item.audio_status !== 'not_applicable') {
-    audioHtml = `<div class="meta">音声状態: ${escapeHtml(item.audio_status)} (${escapeHtml(item.audio_error || '')})</div>`;
+  const audioSrc = item.audio_url ? `${item.audio_url}?token=${encodeURIComponent(authToken)}` : '';
+  let audioFallbackHtml = '';
+  if (!audioSrc && item.audio_status && item.audio_status !== 'not_applicable') {
+    audioFallbackHtml = `<div class="meta">音声状態: ${escapeHtml(item.audio_status)} (${escapeHtml(item.audio_error || '')})</div>`;
   }
   let mapHtml = '';
   if (mapMeta && item.map_pixel && item.map_pixel.in_bounds) {
@@ -680,12 +690,148 @@ function renderCard(item, isLatest) {
     const topPct = (item.map_pixel.py / mapMeta.height * 100).toFixed(2);
     mapHtml = `<div class="map-wrap"><img src="/api/map/image?token=${encodeURIComponent(authToken)}" alt="地図"><div class="pin" style="left:${leftPct}%;top:${topPct}%;"></div></div>`;
   }
-  const resumeBtn = isLatest ? `<button class="btn btn-resume" onclick="requestResume('${escapeHtml(item.encounter_id)}')">巡回再開を要求（安全確認後に再開）</button>` : '';
-  return `<div class="card ${isFall ? 'fall' : ''}">
-    <div>${badge} <span class="meta">ID: ${escapeHtml(item.encounter_id)}</span></div>
-    <div class="meta">発見時刻: ${escapeHtml(item.detected_at_iso)} / 人数: ${escapeHtml(item.person_count)}名 / 位置: ${escapeHtml(posText)}</div>
-    ${imgHtml}${audioHtml}${mapHtml}${resumeBtn}
-  </div>`;
+  const resumeHtml = isLatest ? `<button class="btn btn-resume" onclick="requestResume('${escapeHtml(item.encounter_id)}')">巡回再開を要求（安全確認後に再開）</button>` : '';
+  return {isFall, headHtml, metaHtml, imgHtml, audioSrc, audioFallbackHtml, mapHtml, resumeHtml};
+}
+function ensureCard(item, isLatest) {
+  const key = itemKey(item);
+  const parts = buildCardParts(item, isLatest);
+  let entry = cardStore.get(key);
+  if (!entry) {
+    const el = document.createElement('div');
+    el.dataset.cardKey = key;
+    const head = document.createElement('div');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const imgSlot = document.createElement('div');
+    const audioSlot = document.createElement('div');
+    const mapSlot = document.createElement('div');
+    const actionSlot = document.createElement('div');
+    el.append(head, meta, imgSlot, audioSlot, mapSlot, actionSlot);
+    entry = {el, head, meta, imgSlot, audioSlot, mapSlot, actionSlot, state: {}};
+    cardStore.set(key, entry);
+  }
+  const st = entry.state;
+  const cls = 'card' + (parts.isFall ? ' fall' : '');
+  if (st.cls !== cls) { entry.el.className = cls; st.cls = cls; }
+  if (st.headHtml !== parts.headHtml) { entry.head.innerHTML = parts.headHtml; st.headHtml = parts.headHtml; }
+  if (st.metaHtml !== parts.metaHtml) { entry.meta.textContent = parts.metaHtml; st.metaHtml = parts.metaHtml; }
+  if (st.imgHtml !== parts.imgHtml) { entry.imgSlot.innerHTML = parts.imgHtml; st.imgHtml = parts.imgHtml; }
+  if (st.audioSrc !== parts.audioSrc || st.audioFallbackHtml !== parts.audioFallbackHtml) {
+    if (parts.audioSrc) {
+      let audio = entry.audioSlot.querySelector('audio');
+      if (!audio) {
+        entry.audioSlot.innerHTML = '';
+        audio = document.createElement('audio');
+        audio.controls = true;
+        audio.addEventListener('ended', () => reconcileNotifications(lastItems));
+        entry.audioSlot.appendChild(audio);
+      }
+      if (audio.getAttribute('src') !== parts.audioSrc) {
+        audio.setAttribute('src', parts.audioSrc);
+      }
+    } else {
+      entry.audioSlot.innerHTML = parts.audioFallbackHtml;
+    }
+    st.audioSrc = parts.audioSrc;
+    st.audioFallbackHtml = parts.audioFallbackHtml;
+  }
+  if (st.mapHtml !== parts.mapHtml) { entry.mapSlot.innerHTML = parts.mapHtml; st.mapHtml = parts.mapHtml; }
+  if (st.resumeHtml !== parts.resumeHtml) { entry.actionSlot.innerHTML = parts.resumeHtml; st.resumeHtml = parts.resumeHtml; }
+  return entry.el;
+}
+function moveCardPreservingPausedTime(container, cardEl, beforeNode, pausedTimes) {
+  const audio = cardEl.querySelector('audio');
+  const snap = pausedTimes ? (pausedTimes.get(cardEl) || 0) : 0;
+  const savedTime = snap || ((audio && audio.paused && audio.currentTime > 0) ? audio.currentTime : 0);
+  container.insertBefore(cardEl, beforeNode || null);
+  if (audio && savedTime > 0) {
+    const restore = () => {
+      try { audio.currentTime = savedTime; } catch (e) {}
+    };
+    if (audio.readyState >= 1) restore();
+    else audio.addEventListener('loadedmetadata', restore, {once: true});
+  }
+}
+function syncContainer(container, desiredEls, emptyText, pausedTimes) {
+  const placeholder = container.querySelector(':scope > .empty-placeholder');
+  if (!desiredEls.length) {
+    for (const child of Array.from(container.children)) {
+      if (child !== placeholder) container.removeChild(child);
+    }
+    if (!placeholder) {
+      const div = document.createElement('div');
+      div.className = 'meta empty-placeholder';
+      div.textContent = emptyText;
+      container.appendChild(div);
+    } else if (placeholder.textContent !== emptyText) {
+      placeholder.textContent = emptyText;
+    }
+    return;
+  }
+  if (placeholder) container.removeChild(placeholder);
+  const desiredSet = new Set(desiredEls);
+  for (const child of Array.from(container.children)) {
+    if (!desiredSet.has(child)) {
+      container.removeChild(child);
+    }
+  }
+  // Insert/reorder without ever detaching a card that is already in place (or playing).
+  for (let i = desiredEls.length - 1; i >= 0; i--) {
+    const el = desiredEls[i];
+    const nextEl = desiredEls[i + 1] || null;
+    if (el.parentNode !== container || el.nextSibling !== nextEl) {
+      if (isAudioPlaying(el) && el.parentNode === container) {
+        continue;
+      }
+      moveCardPreservingPausedTime(container, el, nextEl, pausedTimes);
+    }
+  }
+}
+function reconcileNotifications(items) {
+  lastItems = items || [];
+  const latestEl = document.getElementById('latest');
+  const historyEl = document.getElementById('history');
+  const activeKeys = new Set();
+  const latestCards = [];
+  const historyCards = [];
+  if (lastItems.length) {
+    const firstKey = itemKey(lastItems[0]);
+    activeKeys.add(firstKey);
+    latestCards.push(ensureCard(lastItems[0], true));
+    for (let i = 1; i < lastItems.length; i++) {
+      const k = itemKey(lastItems[i]);
+      activeKeys.add(k);
+      const cardEl = ensureCard(lastItems[i], false);
+      // Keep a playing card in #latest until playback ends so reparenting never pauses audio.
+      if (cardEl.parentNode === latestEl && isAudioPlaying(cardEl)) {
+        latestCards.push(cardEl);
+      } else {
+        historyCards.push(cardEl);
+      }
+    }
+  }
+  // Keep any playing card mounted even if aged out of list, until playback finishes.
+  for (const [k, entry] of Array.from(cardStore.entries())) {
+    if (!activeKeys.has(k)) {
+      if (isAudioPlaying(entry.el)) {
+        if (entry.el.parentNode === latestEl) latestCards.push(entry.el);
+        else if (entry.el.parentNode === historyEl) historyCards.push(entry.el);
+      } else {
+        if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+        cardStore.delete(k);
+      }
+    }
+  }
+  const pausedTimes = new Map();
+  for (const entry of cardStore.values()) {
+    const a = entry.el.querySelector('audio');
+    if (a && a.paused && !a.ended && a.currentTime > 0) {
+      pausedTimes.set(entry.el, a.currentTime);
+    }
+  }
+  syncContainer(latestEl, latestCards, '通知はまだありません', pausedTimes);
+  syncContainer(historyEl, historyCards, '履歴なし', pausedTimes);
 }
 async function pollAll() {
   if (!authToken) return;
@@ -708,9 +854,7 @@ async function pollAll() {
     const nr = await fetch('/api/notifications', {headers: authHeaders()});
     if (!nr.ok) return;
     const data = await nr.json();
-    const items = data.notifications || [];
-    document.getElementById('latest').innerHTML = items.length ? renderCard(items[0], true) : '<div class="meta">通知はまだありません</div>';
-    document.getElementById('history').innerHTML = items.slice(1).map(i => renderCard(i, false)).join('') || '<div class="meta">履歴なし</div>';
+    reconcileNotifications(data.notifications || []);
   } catch (e) {
     const pill = document.getElementById('robot-status');
     if (pill) {
@@ -756,6 +900,31 @@ def _parse_multipart_raw(content_type, body_bytes):
         elif name:
             fields[name] = payload.decode('utf-8', errors='replace')
     return fields, files
+
+
+def _parse_byte_range(range_header, total):
+    """Parse a single HTTP byte Range header into inclusive (start, end), or None."""
+    if not range_header or not range_header.startswith('bytes=') or total <= 0:
+        return None
+    spec = range_header[6:].split(',', 1)[0].strip()
+    if '-' not in spec:
+        return None
+    s_raw, e_raw = spec.split('-', 1)
+    try:
+        if s_raw == '':
+            suffix = int(e_raw)
+            if suffix <= 0:
+                return None
+            start = max(0, total - suffix)
+            end = total - 1
+        else:
+            start = int(s_raw)
+            end = min(total - 1, int(e_raw)) if e_raw else total - 1
+        if 0 <= start <= end < total:
+            return start, end
+    except ValueError:
+        return None
+    return None
 
 
 def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_days=7,
@@ -829,7 +998,22 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
         path = store.get_media_path(filename)
         if path is None:
             return jsonify(error='not_found_or_invalid_path'), 404
-        return send_file(str(path))
+        total = path.stat().st_size
+        rng = _parse_byte_range(request.headers.get('Range', ''), total)
+        if rng is not None:
+            start, end = rng
+            with path.open('rb') as fh:
+                fh.seek(start)
+                chunk = fh.read(end - start + 1)
+            ctype = 'audio/wav' if path.suffix == '.wav' else ('image/png' if path.suffix == '.png' else 'image/jpeg')
+            resp = Response(chunk, status=206, mimetype=ctype)
+            resp.headers['Accept-Ranges'] = 'bytes'
+            resp.headers['Content-Range'] = f'bytes {start}-{end}/{total}'
+            resp.headers['Content-Length'] = str(len(chunk))
+            return resp
+        resp = send_file(str(path))
+        resp.headers['Accept-Ranges'] = 'bytes'
+        return resp
 
     @app.route('/api/map', methods=['GET'])
     def get_map_meta():
@@ -991,8 +1175,24 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, reten
             if mp is None:
                 return _json_resp(start_response, '404 Not Found', dict(error='not_found_or_invalid_path'))
             data = mp.read_bytes()
+            total = len(data)
             ctype = 'audio/wav' if mp.suffix == '.wav' else ('image/png' if mp.suffix == '.png' else 'image/jpeg')
-            start_response('200 OK', [('Content-Type', ctype), ('Content-Length', str(len(data)))])
+            rng = _parse_byte_range(environ.get('HTTP_RANGE', ''), total)
+            if rng is not None:
+                start, end = rng
+                chunk = data[start:end + 1]
+                start_response('206 Partial Content', [
+                    ('Content-Type', ctype),
+                    ('Accept-Ranges', 'bytes'),
+                    ('Content-Range', f'bytes {start}-{end}/{total}'),
+                    ('Content-Length', str(len(chunk))),
+                ])
+                return [chunk]
+            start_response('200 OK', [
+                ('Content-Type', ctype),
+                ('Accept-Ranges', 'bytes'),
+                ('Content-Length', str(total)),
+            ])
             return [data]
 
         if path == '/api/map' and method == 'GET':
