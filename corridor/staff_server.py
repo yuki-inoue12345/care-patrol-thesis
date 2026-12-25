@@ -1114,20 +1114,56 @@ async function logout() {
     });
   } catch (e) {}
 }
-async function saveToken() {
-  const inp = document.getElementById('token-input');
-  const nextTok = inp ? inp.value.trim() : '';
-  if (!nextTok) {
-    await logout();
-    return;
+function extractAndScrubInviteToken() {
+  try {
+    const rawHash = (typeof location !== 'undefined' && location && location.hash) ? String(location.hash) : '';
+    if (!rawHash || rawHash === '#') return '';
+    const body = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+    let inviteTok = '';
+    const kept = [];
+    for (const part of body.split('&')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+      const rawVal = eq >= 0 ? part.slice(eq + 1) : '';
+      let key = rawKey;
+      try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')); } catch (e) {}
+      if (key === 'invite') {
+        if (!inviteTok) {
+          try { inviteTok = decodeURIComponent(rawVal.replace(/\+/g, ' ')).trim(); }
+          catch (e) { inviteTok = rawVal.trim(); }
+        }
+        continue;
+      }
+      kept.push(part);
+    }
+    if (!inviteTok) return '';
+    const remaining = kept.join('&');
+    const cleanUrl = ((location.pathname || '/') + (location.search || '') + (remaining ? ('#' + remaining) : ''));
+    try {
+      if (typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
+        history.replaceState(null, '', cleanUrl);
+      } else {
+        location.hash = remaining;
+      }
+    } catch (e) {
+      try { location.hash = remaining; } catch (_e) {}
+    }
+    return inviteTok;
+  } catch (e) {
+    return '';
   }
+}
+async function authenticateWithToken(nextTok, opts) {
+  const fromUserGesture = Boolean(opts && opts.fromUserGesture);
+  const clearInput = Boolean(opts && opts.clearInput);
   authGeneration += 1;
   const myGen = authGeneration;
   sessionActive = false;
   clearLegacyStoredToken();
   resetAlertState();
   clearSensitiveDisplay('接続中...');
-  enableAlertsFromUserGesture();
+  if (fromUserGesture) enableAlertsFromUserGesture();
   try {
     const res = await fetch('/api/session', {
       method: 'POST',
@@ -1135,22 +1171,41 @@ async function saveToken() {
       headers: {'Content-Type': 'application/json', 'X-Care-CSRF': '1'},
       body: JSON.stringify({token: nextTok}),
     });
-    if (myGen !== authGeneration) return;
+    if (myGen !== authGeneration) return false;
     if (!res.ok) {
       handleUnauthorized(myGen);
-      return;
+      return false;
     }
-    if (inp) inp.value = '';
+    if (clearInput) {
+      const inp = document.getElementById('token-input');
+      if (inp) inp.value = '';
+    }
     sessionActive = true;
     await pollAll();
+    return true;
   } catch (e) {
-    if (myGen !== authGeneration) return;
+    if (myGen !== authGeneration) return false;
     const pill = document.getElementById('robot-status');
     if (pill) {
       pill.textContent = '状態: サーバー通信エラー';
       pill.classList.add('stale');
     }
+    return false;
   }
+}
+function tryInviteAutoLogin() {
+  const inviteTok = extractAndScrubInviteToken();
+  if (!inviteTok) return null;
+  return authenticateWithToken(inviteTok, {fromUserGesture: false, clearInput: false});
+}
+async function saveToken() {
+  const inp = document.getElementById('token-input');
+  const nextTok = inp ? inp.value.trim() : '';
+  if (!nextTok) {
+    await logout();
+    return;
+  }
+  await authenticateWithToken(nextTok, {fromUserGesture: true, clearInput: true});
 }
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1429,8 +1484,17 @@ try {
     document.addEventListener('pointerdown', resumeOnGesture, {passive: true});
   }
 } catch (e) {}
+try {
+  if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', () => {
+      tryInviteAutoLogin();
+    });
+  }
+} catch (e) {}
 setInterval(pollAll, 3000);
-pollAll();
+if (!tryInviteAutoLogin()) {
+  pollAll();
+}
 </script>
 </body>
 </html>

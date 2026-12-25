@@ -5317,3 +5317,353 @@ def test_v19_external_mode_notify_runtime_contract_and_desktop_icon(tmp_path, mo
     content = entries[0].read_text(encoding='utf-8')
     assert 'Name=ココ介護' in content
     assert 'staff_notify_ctl.py' in content and 'run-app --' in content and '--external-base' in content
+
+
+def test_v19_2_invite_fragment_auto_login_scrub_rejection_and_manual_coexistence():
+    """Verify #invite= fragment auto-login via POST /api/session, immediate history.replaceState scrub, zero storage/query leakage, invalid & robot token rejection, restart recovery, and manual login coexistence in simulated Node.js browser."""
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _subprocess
+    from corridor.staff_server import SMARTPHONE_HTML
+
+    node_bin = _shutil.which('node')
+    if not node_bin:
+        pytest.skip('node is not installed')
+    m = _re.search(r'<script>(.*?)</script>', SMARTPHONE_HTML, _re.S)
+    assert m is not None
+    assert '?token=' not in SMARTPHONE_HTML
+    assert 'history.replaceState' in m.group(1)
+
+    harness = r"""
+const vm = require('vm');
+const scriptSrc = process.argv[1];
+class NodeEl {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = []; this.parentNode = null; this.dataset = {};
+    this.attrs = {}; this.listeners = {}; this.className = '';
+    this._text = ''; this._html = '';
+    this.paused = true; this.ended = false; this.currentTime = 0; this.readyState = 1;
+    this.classList = {
+      add: (c) => { if (!this.className.split(' ').includes(c)) this.className = (this.className + ' ' + c).trim(); },
+      toggle: (c, on) => { const s = new Set(this.className.split(' ').filter(Boolean)); on ? s.add(c) : s.delete(c); this.className = Array.from(s).join(' '); },
+    };
+  }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.children.indexOf(this); return i >= 0 ? (this.parentNode.children[i + 1] || null) : null; }
+  set innerHTML(v) { this._html = String(v); this.children = []; }
+  get innerHTML() { return this._html; }
+  set textContent(v) { this._text = String(v); }
+  get textContent() { return this._text; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  pause() { this.paused = true; }
+  load() {}
+  addEventListener(ev, fn, opts) { (this.listeners[ev] = this.listeners[ev] || []).push({fn, once: Boolean(opts && opts.once)}); }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.children.push(c); return c; }
+  append(...ns) { for (const n of ns) this.appendChild(n); }
+  insertBefore(c, r) {
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    const i = r ? this.children.indexOf(r) : -1;
+    if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; } return c; }
+  querySelector(s) {
+    if (s === 'audio') { if (this.tagName === 'AUDIO') return this; for (const c of this.children) { const f = c.querySelector('audio'); if (f) return f; } return null; }
+    if (s === ':scope > .empty-placeholder') return this.children.find(c => c.className.includes('empty-placeholder')) || null;
+    return null;
+  }
+}
+
+function makeEnv(initialHash, initialCookieAuthed, validStaffToken) {
+  const els = {
+    'token-input': Object.assign(new NodeEl('input'), {value: ''}),
+    'robot-status': new NodeEl('span'),
+    'latest': new NodeEl('div'),
+    'history': new NodeEl('div'),
+    'alert-status': new NodeEl('span'),
+    'alert-enable-btn': new NodeEl('button'),
+  };
+  const ls = {_d: {}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}};
+  const ss = {_d: {}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}};
+  const loc = {pathname: '/', search: '', hash: initialHash};
+  const replacedUrls = [];
+  const winListeners = {};
+  const sessionCalls = [];
+  const fetchUrls = [];
+  let cookieAuthed = Boolean(initialCookieAuthed);
+  const itemA = {id: 1, encounter_id: 'enc-inv-1', notification_type: 'normal', fall_suspect: false, detected_at_iso: '2026-12-25T10:00:00Z', person_count: 1, position: {x: 1, y: 2}, staff_image_url: null, image_status: 'not_applicable', audio_url: null, audio_status: 'not_applicable', map_pixel: null};
+
+  const hist = {
+    replaceState(_st, _title, url) {
+      replacedUrls.push(String(url));
+      const u = String(url);
+      const hIdx = u.indexOf('#');
+      loc.hash = hIdx >= 0 ? u.slice(hIdx) : '';
+    },
+  };
+  const ctx = {
+    console, Map, Set, Array, Object, String, Number, Boolean, JSON, Promise, encodeURIComponent, decodeURIComponent,
+    localStorage: ls, sessionStorage: ss, location: loc, history: hist,
+    window: {addEventListener(ev, fn){ (winListeners[ev] = winListeners[ev] || []).push(fn); }},
+    document: {getElementById(id){return els[id]||null;}, createElement(t){return new NodeEl(t);}, addEventListener(){}},
+    navigator: {vibrate(){ return true; }},
+    alert() {}, setInterval() { return 1; },
+    async fetch(url, opts) {
+      fetchUrls.push(String(url));
+      if (url === '/api/session') {
+        sessionCalls.push({
+          method: opts && opts.method,
+          credentials: opts && opts.credentials,
+          csrf: opts && opts.headers && opts.headers['X-Care-CSRF'],
+          ctype: opts && opts.headers && opts.headers['Content-Type'],
+          hashAtFetchTime: loc.hash,
+          tokenLen: JSON.parse((opts && opts.body) || '{}').token ? JSON.parse(opts.body).token.length : 0,
+        });
+        if (!opts || !opts.headers || opts.headers['X-Care-CSRF'] !== '1') {
+          return {ok: false, status: 403, async json(){ return {authenticated: false, error: 'csrf'}; }};
+        }
+        const body = JSON.parse(opts.body || '{}');
+        if (body.token === validStaffToken) {
+          cookieAuthed = true;
+          return {ok: true, status: 200, async json(){ return {authenticated: true}; }};
+        }
+        return {ok: false, status: 401, async json(){ return {authenticated: false, error: 'unauthorized'}; }};
+      }
+      if (url === '/api/logout') {
+        cookieAuthed = false;
+        return {ok: true, status: 200, async json(){ return {authenticated: false}; }};
+      }
+      if (!cookieAuthed) return {ok: false, status: 401, async json(){ return {error: 'unauthorized'}; }};
+      if (url === '/api/map') return {ok: true, status: 200, async json(){ return {available: false}; }};
+      if (url === '/api/status') return {ok: true, status: 200, async json(){ return {display_status: '巡回中', stale: false, connection_state: 'connected'}; }};
+      if (url === '/api/notifications') return {ok: true, status: 200, async json(){ return {notifications: [itemA]}; }};
+      return {ok: false, status: 404, async json(){ return {}; }};
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(scriptSrc, ctx);
+  return {ctx, els, ls, ss, loc, replacedUrls, winListeners, sessionCalls, fetchUrls, setCookieAuthed(v){ cookieAuthed = v; }};
+}
+
+(async () => {
+  const staffTok = 'staff-invite-sim-' + 'a'.repeat(48);
+  const robotTok = 'robot-invite-sim-' + 'b'.repeat(48);
+
+  // 1. Valid invite URL auto-login: immediate scrub before /api/session, zero storage/query leak, loads notifications.
+  const e1 = makeEnv('#invite=' + encodeURIComponent(staffTok), false, staffTok);
+  await new Promise(r => setTimeout(r, 30));
+  if (e1.replacedUrls.length !== 1 || e1.replacedUrls[0] !== '/') throw new Error('expected clean replaceState / got: ' + JSON.stringify(e1.replacedUrls));
+  if (e1.loc.hash !== '') throw new Error('hash not scrubbed: ' + e1.loc.hash);
+  if (e1.sessionCalls.length !== 1) throw new Error('expected 1 /api/session call, got ' + e1.sessionCalls.length);
+  if (e1.sessionCalls[0].hashAtFetchTime !== '') throw new Error('hash must be scrubbed before /api/session fetch');
+  if (e1.sessionCalls[0].csrf !== '1' || e1.sessionCalls[0].credentials !== 'same-origin') throw new Error('CSRF or credentials missing');
+  if (Object.keys(e1.ls._d).length !== 0 || Object.keys(e1.ss._d).length !== 0) throw new Error('token leaked to Web Storage');
+  if (e1.els['token-input'].value !== '') throw new Error('token leaked into input');
+  if (e1.fetchUrls.some(u => u.includes(staffTok) || u.includes('invite='))) throw new Error('token leaked into fetch URL');
+  if (e1.els['latest'].children.filter(c => c.dataset && c.dataset.cardKey).length !== 1) throw new Error('notification card did not render after invite auto-login');
+
+  // 2. Server restart invalidates Cookie -> 401 -> reopening valid invite link via hashchange re-authenticates.
+  e1.setCookieAuthed(false);
+  await e1.ctx.pollAll();
+  if (!e1.els['robot-status'].textContent.includes('認証エラー')) throw new Error('401 not shown after restart');
+  if (e1.els['latest'].children.some(c => c.dataset && c.dataset.cardKey)) throw new Error('cards not cleared on 401');
+  e1.loc.hash = '#invite=' + encodeURIComponent(staffTok) + '&view=keep';
+  for (const fn of (e1.winListeners['hashchange'] || [])) fn();
+  await new Promise(r => setTimeout(r, 30));
+  if (e1.loc.hash !== '#view=keep') throw new Error('expected other hash param preserved, got: ' + e1.loc.hash);
+  if (e1.els['latest'].children.filter(c => c.dataset && c.dataset.cardKey).length !== 1) throw new Error('re-login via invite link after restart failed');
+
+  // 3. Normal URL open (no fragment) uses existing Cookie directly without calling /api/session.
+  const e2 = makeEnv('', true, staffTok);
+  await new Promise(r => setTimeout(r, 30));
+  if (e2.sessionCalls.length !== 0) throw new Error('normal Cookie visit should not call /api/session');
+  if (e2.els['latest'].children.filter(c => c.dataset && c.dataset.cardKey).length !== 1) throw new Error('existing Cookie visit failed to load cards');
+
+  // 4. Robot token in invite URL is scrubbed AND rejected (401), no cards rendered.
+  const e3 = makeEnv('#invite=' + encodeURIComponent(robotTok), false, staffTok);
+  await new Promise(r => setTimeout(r, 30));
+  if (e3.loc.hash !== '') throw new Error('robot token hash not scrubbed');
+  if (!e3.els['robot-status'].textContent.includes('認証エラー')) throw new Error('robot token was not rejected');
+  if (e3.els['latest'].children.some(c => c.dataset && c.dataset.cardKey)) throw new Error('cards rendered for robot token');
+
+  // 5. Invalid/revoked invite token is scrubbed AND rejected (401), then manual login still works.
+  const e4 = makeEnv('#invite=invalid-old-token-value', false, staffTok);
+  await new Promise(r => setTimeout(r, 30));
+  if (e4.loc.hash !== '') throw new Error('invalid token hash not scrubbed');
+  if (!e4.els['robot-status'].textContent.includes('認証エラー')) throw new Error('invalid token was not rejected');
+  e4.els['token-input'].value = staffTok;
+  await e4.ctx.saveToken();
+  if (e4.els['token-input'].value !== '') throw new Error('manual login did not clear input');
+  if (e4.els['latest'].children.filter(c => c.dataset && c.dataset.cardKey).length !== 1) throw new Error('manual fallback login failed');
+
+  console.log('V19_2_NODE_OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    res = _subprocess.run([node_bin, '-e', harness, m.group(1)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f'node failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}'
+    assert 'V19_2_NODE_OK' in res.stdout
+
+
+def test_v19_2_invite_url_generation_backend_session_and_token_rotation(tmp_path):
+    """Verify staff_notify_ctl invite-url generation (staff token only, fragment-only, Funnel auto-detect, strict validation), Flask & stdlib WSGI /api/session Cookie auth, and old invite invalidation on staff token rotation."""
+    import json as _json
+    from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
+    from corridor.staff_server import create_app, create_wsgi_app
+    from tools import staff_notify_ctl as ctl
+
+    staff_tok_v1 = 'staff-v192-rot1-' + 'a' * 48
+    staff_tok_v2 = 'staff-v192-rot2-' + 'c' * 48
+    robot_tok = 'robot-v192-only-' + 'b' * 48
+
+    ts_dir = tmp_path / 'tailscale'
+    active_funnel = {
+        'AllowFunnel': {'koko-care.tail68290e.ts.net:443': True},
+        'Web': {'koko-care.tail68290e.ts.net:443': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:8080'}}}},
+    }
+    _make_mock_tailscale_env(ts_dir, existing_funnel=active_funnel)
+
+    tok_file = tmp_path / 'notify_tokens.env'
+    tok_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok_v1}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    tok_file.chmod(0o600)
+
+    cfg = ctl.StackConfig(data_dir=tmp_path / 'data', token_file=tok_file, tailscale_dir=ts_dir)
+
+    # 1. Auto-detect Funnel HTTPS host and build fragment-only staff invite URL (never robot token, never query string).
+    inv_url = ctl.build_staff_invite_url(cfg, environ={})
+    parsed = _urlparse(inv_url)
+    assert parsed.scheme == 'https'
+    assert parsed.netloc == 'koko-care.tail68290e.ts.net'
+    assert parsed.path == '/'
+    assert parsed.query == ''
+    frag = _parse_qs(parsed.fragment)
+    assert frag.get('invite') == [staff_tok_v1]
+    assert robot_tok not in inv_url
+
+    # 2. Explicit --base-url validation (https only, no query/fragment) & bad permission rejection.
+    inv_explicit = ctl.build_staff_invite_url(cfg, base_url='https://example.ts.net/', environ={})
+    assert inv_explicit == f'https://example.ts.net/#invite={staff_tok_v1}'
+    with pytest.raises(ctl.StackError, match='https://'):
+        ctl.build_staff_invite_url(cfg, base_url='http://example.ts.net', environ={})
+    with pytest.raises(ctl.StackError, match='クエリ'):
+        ctl.build_staff_invite_url(cfg, base_url='https://example.ts.net/?x=1', environ={})
+
+    bad_perm = tmp_path / 'bad_perm.env'
+    bad_perm.write_text(f'CARE_NOTIFY_TOKEN={staff_tok_v1}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    bad_perm.chmod(0o644)
+    cfg_bad = ctl.StackConfig(data_dir=tmp_path / 'data', token_file=bad_perm, tailscale_dir=ts_dir)
+    with pytest.raises(ctl.StackError, match='chmod 600'):
+        ctl.build_staff_invite_url(cfg_bad, base_url='https://example.ts.net', environ={})
+
+    # 3. End-to-end backend check (stdlib WSGI + Flask if installed): fragment token -> POST /api/session -> HttpOnly Secure SameSite=Strict Cookie -> staff API; CSRF/robot/rotated-token rejected.
+    def _wsgi_call(app, method, path, body=b'', headers=None):
+        import io as _io
+        hdrs = dict(headers or {})
+        env = {
+            'REQUEST_METHOD': method,
+            'PATH_INFO': path,
+            'QUERY_STRING': '',
+            'SERVER_NAME': 'koko-care.tail68290e.ts.net',
+            'SERVER_PORT': '443',
+            'wsgi.url_scheme': 'https',
+            'wsgi.input': _io.BytesIO(body),
+            'CONTENT_LENGTH': str(len(body)),
+            'HTTP_HOST': 'koko-care.tail68290e.ts.net',
+            'HTTP_X_FORWARDED_PROTO': 'https',
+        }
+        for k, v in hdrs.items():
+            lk = k.lower()
+            if lk == 'content-type':
+                env['CONTENT_TYPE'] = v
+            else:
+                env['HTTP_' + k.upper().replace('-', '_')] = v
+        captured = {}
+        def sr(status, resp_headers):
+            captured['status'] = int(status.split(' ', 1)[0])
+            captured['headers'] = resp_headers
+        resp_body = b''.join(app(env, sr))
+        return captured['status'], dict(captured['headers']), resp_body
+
+    def _verify_backend(name, call_fn):
+        # Extract token from invite URL fragment (client-side only; HTTP path is /api/session).
+        extracted_v1 = _parse_qs(_urlparse(inv_url).fragment)['invite'][0]
+        csrf_hdrs = {
+            'Content-Type': 'application/json',
+            'X-Care-CSRF': '1',
+            'Origin': 'https://koko-care.tail68290e.ts.net',
+            'Sec-Fetch-Site': 'same-origin',
+        }
+        # Valid staff invite token -> 200 + Secure HttpOnly SameSite=Strict Cookie
+        st, hdrs, _ = call_fn('POST', '/api/session', _json.dumps({'token': extracted_v1}).encode(), csrf_hdrs)
+        assert st == 200, f'{name}: expected 200, got {st}'
+        sc = hdrs.get('Set-Cookie', '')
+        assert 'HttpOnly' in sc and 'SameSite=Strict' in sc and 'Secure' in sc and 'Path=/' in sc
+        cookie_pair = sc.split(';', 1)[0]
+
+        # Cookie accesses staff API
+        st_n, _, _ = call_fn('GET', '/api/notifications', b'', {'Cookie': cookie_pair})
+        assert st_n == 200, f'{name}: Cookie failed on /api/notifications'
+
+        # Cross-site Origin rejected (403)
+        bad_origin = dict(csrf_hdrs, Origin='https://evil.example')
+        st_csrf, _, _ = call_fn('POST', '/api/session', _json.dumps({'token': extracted_v1}).encode(), bad_origin)
+        assert st_csrf == 403, f'{name}: cross-site Origin must be 403'
+
+        # Robot token rejected at /api/session (401)
+        st_rob, _, _ = call_fn('POST', '/api/session', _json.dumps({'token': robot_tok}).encode(), csrf_hdrs)
+        assert st_rob == 401, f'{name}: robot token must be 401'
+
+    wsgi_app1 = create_wsgi_app(
+        tmp_path / 's1.db', tmp_path / 'm1',
+        auth_token=staff_tok_v1, robot_auth_token=robot_tok, external_mode=True,
+    )
+    _verify_backend('wsgi_stdlib', lambda m, p, b, h: _wsgi_call(wsgi_app1, m, p, b, h))
+
+    try:
+        flask_app1 = create_app(
+            tmp_path / 'f1.db', tmp_path / 'fm1',
+            auth_token=staff_tok_v1, robot_auth_token=robot_tok, external_mode=True,
+        )
+    except Exception:
+        flask_app1 = None
+    if flask_app1 is not None:
+        fc = flask_app1.test_client()
+        def _flask_call(m, p, b, h):
+            r = fc.open(p, method=m, data=b, headers=h, base_url='https://koko-care.tail68290e.ts.net')
+            return r.status_code, dict(r.headers), r.get_data()
+        _verify_backend('flask', _flask_call)
+
+    # 4. Token rotation invalidates old invite URL while newly generated invite URL works.
+    tok_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok_v2}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    tok_file.chmod(0o600)
+    inv_url_v2 = ctl.build_staff_invite_url(cfg, environ={})
+    extracted_v1 = _parse_qs(_urlparse(inv_url).fragment)['invite'][0]
+    extracted_v2 = _parse_qs(_urlparse(inv_url_v2).fragment)['invite'][0]
+    assert extracted_v1 != extracted_v2 and extracted_v2 == staff_tok_v2
+
+    wsgi_app2 = create_wsgi_app(
+        tmp_path / 's2.db', tmp_path / 'm2',
+        auth_token=staff_tok_v2, robot_auth_token=robot_tok, external_mode=True,
+    )
+    csrf_hdrs = {
+        'Content-Type': 'application/json',
+        'X-Care-CSRF': '1',
+        'Origin': 'https://koko-care.tail68290e.ts.net',
+        'Sec-Fetch-Site': 'same-origin',
+    }
+    st_old, _, _ = _wsgi_call(wsgi_app2, 'POST', '/api/session', _json.dumps({'token': extracted_v1}).encode(), csrf_hdrs)
+    assert st_old == 401
+    st_new, _, _ = _wsgi_call(wsgi_app2, 'POST', '/api/session', _json.dumps({'token': extracted_v2}).encode(), csrf_hdrs)
+    assert st_new == 200
+    if flask_app1 is not None:
+        flask_app2 = create_app(
+            tmp_path / 'f2.db', tmp_path / 'fm2',
+            auth_token=staff_tok_v2, robot_auth_token=robot_tok, external_mode=True,
+        )
+        fc2 = flask_app2.test_client()
+        r_old = fc2.open('/api/session', method='POST', data=_json.dumps({'token': extracted_v1}).encode(), headers=csrf_hdrs, base_url='https://koko-care.tail68290e.ts.net')
+        assert r_old.status_code == 401
+        r_new = fc2.open('/api/session', method='POST', data=_json.dumps({'token': extracted_v2}).encode(), headers=csrf_hdrs, base_url='https://koko-care.tail68290e.ts.net')
+        assert r_new.status_code == 200

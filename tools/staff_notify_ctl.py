@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+from urllib.parse import quote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_HOST = '127.0.0.1'
@@ -785,6 +786,75 @@ def run_app_with_stack(cfg, app_cmd, *, environ=None):
             _notify_gui_error('ココ介護 通知システム終了エラー', msg)
 
 
+def _extract_funnel_https_base_url(status_json_text):
+    """Extract public HTTPS base URL (https://<host>[:port]) from `tailscale funnel status --json`."""
+    txt = (status_json_text or '').strip()
+    if not txt or txt == '{}':
+        return None
+    try:
+        data = json.loads(txt)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    candidates = []
+    allow_funnel = data.get('AllowFunnel') or {}
+    if isinstance(allow_funnel, dict):
+        for hp, enabled in allow_funnel.items():
+            if enabled and isinstance(hp, str) and hp.strip():
+                candidates.append(hp.strip())
+    if not candidates:
+        web = data.get('Web') or {}
+        if isinstance(web, dict):
+            for hp in web.keys():
+                if isinstance(hp, str) and hp.strip():
+                    candidates.append(hp.strip())
+    for hp in candidates:
+        if hp.endswith(':443'):
+            host_part = hp[:-4]
+        else:
+            host_part = hp
+        if host_part:
+            return f'https://{host_part}'
+    return None
+
+
+def _normalize_invite_base_url(base_url):
+    """Validate and normalize an explicit HTTPS base URL for staff invite links."""
+    raw = str(base_url or '').strip()
+    parsed = urlparse(raw)
+    if parsed.scheme != 'https' or not parsed.netloc:
+        raise StackError('招待URLのベースURLには有効な https:// URL を指定してください。')
+    if parsed.username or parsed.password:
+        raise StackError('ベースURLに認証情報を含めることはできません。')
+    if parsed.query or parsed.fragment:
+        raise StackError('ベースURLにクエリ文字列やフラグメントを含めないでください。')
+    path = (parsed.path or '').rstrip('/')
+    return f'https://{parsed.netloc}{path}'
+
+
+def build_staff_invite_url(cfg, *, base_url=None, environ=None):
+    """Build a secret staff invite URL (#invite=<CARE_NOTIFY_TOKEN>) without ever using CARE_ROBOT_TOKEN."""
+    staff_tok, robot_tok = load_and_validate_tokens(cfg, environ=environ)
+    if hmac.compare_digest(staff_tok, robot_tok):
+        raise StackError('CARE_NOTIFY_TOKEN と CARE_ROBOT_TOKEN が同一のため招待URLを生成できません。')
+    if base_url is not None and str(base_url).strip():
+        clean_base = _normalize_invite_base_url(base_url)
+    else:
+        if not cfg.tailscale_bin.exists():
+            raise StackError('Tailscaleバイナリが見つかりません。--base-url https://<ホスト名> を指定してください。')
+        try:
+            res = _run_tailscale_cmd(cfg, ['funnel', 'status', '--json'], timeout=5.0)
+        except Exception as exc:
+            raise StackError(f'Funnel状態の取得に失敗しました（--base-url で明示指定可能）: {exc}')
+        if res.returncode != 0:
+            raise StackError('公開中のFunnel URLを取得できませんでした。Funnel起動後に再実行するか --base-url https://<ホスト名> を指定してください。')
+        clean_base = _extract_funnel_https_base_url(res.stdout)
+        if not clean_base:
+            raise StackError('有効なFunnel公開URLが見つかりませんでした。--base-url https://<ホスト名> を指定してください。')
+    return f'{clean_base}/#invite={quote(staff_tok, safe="")}'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='ココ介護 通知サーバー・Tailscale・Funnel 起動終了管理')
     parser.add_argument('--host', default=DEFAULT_HOST)
@@ -798,6 +868,8 @@ def main(argv=None):
     sub.add_parser('status', help='現在の起動状態・管理台帳を表示')
     p_run = sub.add_parser('run-app', help='通知スタックを起動し卒研アプリを実行、終了時に自動停止')
     p_run.add_argument('app_cmd', nargs=argparse.REMAINDER)
+    p_inv = sub.add_parser('invite-url', help='職員用トークンから秘密の招待URLを生成して表示（ログ非保存）')
+    p_inv.add_argument('--base-url', default=None, help='公開HTTPSベースURL（省略時は稼働中のFunnel設定から取得）')
 
     args = parser.parse_args(argv)
     cfg = StackConfig(
@@ -824,6 +896,11 @@ def main(argv=None):
             if cmd and cmd[0] == '--':
                 cmd = cmd[1:]
             return run_app_with_stack(cfg, cmd)
+        if args.cmd == 'invite-url':
+            url = build_staff_invite_url(cfg, base_url=args.base_url)
+            print(url)
+            print('注意: 秘密の招待URLです。職員以外へ共有せず、漏えい時はトークンを再生成してください。', file=sys.stderr)
+            return 0
     except StackError as exc:
         print(f'ERROR: {exc}', file=sys.stderr, flush=True)
         return 2
