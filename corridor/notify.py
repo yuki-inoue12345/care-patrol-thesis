@@ -267,6 +267,25 @@ def encode_multipart_formdata(fields, files):
     return body, content_type
 
 
+def _resolve_robot_auth_token(explicit_token):
+    """Resolve robot-side auth token.
+
+    In external mode (CARE_EXTERNAL_MODE=1), strictly uses CARE_ROBOT_TOKEN only
+    (no fallback to CARE_NOTIFY_TOKEN and no override from legacy notify_auth_token).
+    In local mode, preserves: explicit non-empty value > CARE_ROBOT_TOKEN > CARE_NOTIFY_TOKEN.
+    """
+    if os.environ.get('CARE_EXTERNAL_MODE', '').strip().lower() in ('1', 'true', 'yes'):
+        return os.environ.get('CARE_ROBOT_TOKEN', '').strip()
+    if explicit_token is not None:
+        tok = str(explicit_token).strip()
+        if tok:
+            return tok
+    return (
+        os.environ.get('CARE_ROBOT_TOKEN', '').strip()
+        or os.environ.get('CARE_NOTIFY_TOKEN', '').strip()
+    )
+
+
 class HttpStaffNotifier:
     """Multipart HTTP staff notification sender.
 
@@ -282,7 +301,7 @@ class HttpStaffNotifier:
         self.headers = dict(headers or {})
 
     def _auth_headers(self):
-        token = self.auth_token if self.auth_token is not None else os.environ.get('CARE_NOTIFY_TOKEN', '')
+        token = _resolve_robot_auth_token(self.auth_token)
         hdrs = dict(self.headers)
         if token:
             hdrs['X-Care-Token'] = token
@@ -418,7 +437,7 @@ class HttpResumePoller:
         self._worker = None
 
     def _headers(self):
-        token = self.auth_token if self.auth_token is not None else os.environ.get('CARE_NOTIFY_TOKEN', '')
+        token = _resolve_robot_auth_token(self.auth_token)
         hdrs = {'Accept': 'application/json'}
         if token:
             hdrs['X-Care-Token'] = token
@@ -684,7 +703,7 @@ class HttpStatusPublisher:
         self.failed_count = 0
 
     def _headers(self):
-        token = self.auth_token if self.auth_token is not None else os.environ.get('CARE_NOTIFY_TOKEN', '')
+        token = _resolve_robot_auth_token(self.auth_token)
         hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         if token:
             hdrs['X-Care-Token'] = token

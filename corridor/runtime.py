@@ -48,11 +48,18 @@ class Runtime:
         self.rows = a.load_uniforms(cfg.get('uniforms')) if cfg.get('uniforms') else []
         self.lock = threading.Lock()
         self.loss_guard = TemporaryLossGuard(max_hold_s=float(cfg.get('max_hold_s', 1.5)))
+        import os as _os
+        _ext_mode = _os.environ.get('CARE_EXTERNAL_MODE', '').strip().lower() in ('1', 'true', 'yes')
+        _env_notify_url = _os.environ.get('CARE_NOTIFY_URL', '').strip() if _ext_mode else ''
+        _eff_notify_url = _env_notify_url or cfg.get('notify_url')
+        _eff_resume_url = _env_notify_url or cfg.get('resume_poll_url') or _eff_notify_url
+        _eff_status_url = _env_notify_url or cfg.get('status_url') or _eff_notify_url
+        _eff_auth_token = None if _ext_mode else cfg.get('notify_auth_token')
         if notifier is None:
             transport = HttpStaffNotifier(
-                cfg.get('notify_url'),
+                _eff_notify_url,
                 timeout_s=float(cfg.get('notify_timeout_s', 5.0)),
-                auth_token=cfg.get('notify_auth_token'),
+                auth_token=_eff_auth_token,
             )
         else:
             transport = notifier
@@ -70,10 +77,10 @@ class Runtime:
         )
         if resume_poller is not None:
             self.resume_poller = resume_poller
-        elif cfg.get('notify_url'):
+        elif _eff_notify_url:
             self.resume_poller = HttpResumePoller(
-                cfg.get('resume_poll_url') or cfg.get('notify_url'),
-                auth_token=cfg.get('notify_auth_token'),
+                _eff_resume_url,
+                auth_token=_eff_auth_token,
                 timeout_s=float(cfg.get('resume_poll_timeout_s', 1.5)),
                 poll_interval_s=float(cfg.get('resume_poll_interval_s', 2.0)),
                 failed_ack_retry_interval_s=float(cfg.get('failed_ack_retry_interval_s', 15.0)),
@@ -85,10 +92,10 @@ class Runtime:
             self.resume_poller = None
         if status_publisher is not None:
             self.status_publisher = status_publisher
-        elif cfg.get('notify_url') and cfg.get('enable_status_publish', True):
+        elif _eff_notify_url and cfg.get('enable_status_publish', True):
             self.status_publisher = HttpStatusPublisher(
-                cfg.get('status_url') or cfg.get('notify_url'),
-                auth_token=cfg.get('notify_auth_token'),
+                _eff_status_url,
+                auth_token=_eff_auth_token,
                 timeout_s=float(cfg.get('status_publish_timeout_s', 1.5)),
                 publish_interval_s=float(cfg.get('status_publish_interval_s', 5.0)),
                 clock=self.clock,

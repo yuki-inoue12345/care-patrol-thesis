@@ -12,9 +12,11 @@
   (never hardcoded in source).
 """
 import argparse
+import base64
 from datetime import datetime, timezone
 from email.parser import BytesParser
 from email.policy import default as email_policy
+import hashlib
 import hmac
 import json
 import math
@@ -24,9 +26,12 @@ import re
 import signal
 from socketserver import ThreadingMixIn
 import sqlite3
+import struct
 import threading
 import time
 import uuid
+import zlib
+from urllib.parse import urlparse
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
 import cv2
@@ -56,6 +61,9 @@ def _sanitize_error(exc_or_msg):
 ALLOWED_IMAGE_EXTS = frozenset({'.jpg', '.jpeg', '.png'})
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
+SESSION_COOKIE_NAME = 'care_staff_session'
+DEFAULT_SESSION_TTL_S = 7 * 24 * 3600
+MIN_EXTERNAL_TOKEN_LEN = 32
 
 
 def load_ros_map(map_yaml_path):
@@ -109,13 +117,40 @@ def ros_map_to_pixel(map_meta, position):
 class StaffNotificationStore:
     """SQLite + local media directory storage with transactional file/DB integrity."""
 
-    def __init__(self, db_path, media_dir, *, auth_token=None, map_yaml=None, retention_days=7,
-                 status_stale_s=30.0):
+    def __init__(self, db_path, media_dir, *, auth_token=None, robot_auth_token=None,
+                 external_mode=False, session_ttl_s=DEFAULT_SESSION_TTL_S,
+                 min_token_len=MIN_EXTERNAL_TOKEN_LEN,
+                 map_yaml=None, retention_days=7, status_stale_s=30.0):
+        self.external_mode = bool(external_mode)
+        self.session_ttl_s = max(60, int(session_ttl_s))
+        self.min_token_len = max(1, int(min_token_len))
+        raw_staff = (auth_token if auth_token is not None else os.environ.get('CARE_NOTIFY_TOKEN', ''))
+        raw_staff = str(raw_staff or '').strip()
+        if robot_auth_token is not None:
+            raw_robot = str(robot_auth_token or '').strip()
+        else:
+            raw_robot = os.environ.get('CARE_ROBOT_TOKEN', '').strip()
+        if self.external_mode:
+            if not raw_staff or len(raw_staff) < self.min_token_len:
+                raise ValueError(
+                    f'external_mode requires CARE_NOTIFY_TOKEN with length >= {self.min_token_len}'
+                )
+            if not raw_robot or len(raw_robot) < self.min_token_len:
+                raise ValueError(
+                    f'external_mode requires CARE_ROBOT_TOKEN with length >= {self.min_token_len}'
+                )
+            if hmac.compare_digest(raw_staff, raw_robot):
+                raise ValueError(
+                    'external_mode requires CARE_NOTIFY_TOKEN and CARE_ROBOT_TOKEN to be distinct'
+                )
+            self.robot_auth_token = raw_robot
+        else:
+            self.robot_auth_token = raw_robot if raw_robot else raw_staff
+        self.auth_token = raw_staff
         self.db_path = Path(db_path)
         self.media_dir = Path(media_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.auth_token = auth_token if auth_token is not None else os.environ.get('CARE_NOTIFY_TOKEN', '')
         self.retention_days = max(1, int(retention_days))
         self.status_stale_s = max(1.0, float(status_stale_s))
         self.map_meta = load_ros_map(map_yaml) if map_yaml else None
@@ -123,6 +158,14 @@ class StaffNotificationStore:
         self._purge_lock = threading.Lock()
         self._purge_stop = threading.Event()
         self._purge_thread = None
+        self._session_lock = threading.Lock()
+        self._boot_secret = os.urandom(32)
+        self._session_signing_key = hmac.new(
+            self._boot_secret,
+            f'care-staff-session-v1:{self.auth_token}'.encode('utf-8'),
+            hashlib.sha256,
+        ).digest()
+        self._revoked_sids = {}
         self.journal_mode = 'unknown'
         self._init_db()
 
@@ -215,6 +258,84 @@ class StaffNotificationStore:
         if not token or not isinstance(token, str):
             return False
         return hmac.compare_digest(token.strip(), self.auth_token)
+
+    def check_robot_auth(self, token):
+        if not self.robot_auth_token:
+            return False
+        if not token or not isinstance(token, str):
+            return False
+        return hmac.compare_digest(token.strip(), self.robot_auth_token)
+
+    def _sign_session_payload(self, payload_b64):
+        sig = hmac.new(
+            self._session_signing_key,
+            payload_b64.encode('ascii'),
+            hashlib.sha256,
+        ).digest()
+        return base64.urlsafe_b64encode(sig).rstrip(b'=').decode('ascii')
+
+    def create_session_cookie(self, *, now_s=None):
+        now_int = int(time.time() if now_s is None else now_s)
+        payload = {
+            'sid': uuid.uuid4().hex,
+            'iat': now_int,
+            'exp': now_int + self.session_ttl_s,
+        }
+        raw = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        payload_b64 = base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+        sig_b64 = self._sign_session_payload(payload_b64)
+        return f'{payload_b64}.{sig_b64}', self.session_ttl_s
+
+    def _decode_signed_session(self, cookie_val):
+        if not self.auth_token or not cookie_val or not isinstance(cookie_val, str):
+            return None
+        parts = cookie_val.strip().split('.')
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        payload_b64, sig_b64 = parts
+        expected_sig = self._sign_session_payload(payload_b64)
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return None
+        try:
+            pad = '=' * (-len(payload_b64) % 4)
+            data = json.loads(base64.urlsafe_b64decode((payload_b64 + pad).encode('ascii')).decode('utf-8'))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        sid = data.get('sid')
+        iat = data.get('iat')
+        exp = data.get('exp')
+        if not (isinstance(sid, str) and len(sid) == 32):
+            return None
+        if not (isinstance(iat, (int, float)) and isinstance(exp, (int, float))):
+            return None
+        return data
+
+    def verify_session_cookie(self, cookie_val, *, now_s=None):
+        data = self._decode_signed_session(cookie_val)
+        if data is None:
+            return False
+        now = float(time.time() if now_s is None else now_s)
+        if now >= float(data['exp']) or float(data['iat']) > now + 60.0:
+            return False
+        sid = data['sid']
+        with self._session_lock:
+            if sid in self._revoked_sids:
+                return False
+        return True
+
+    def revoke_session_cookie(self, cookie_val, *, now_s=None):
+        data = self._decode_signed_session(cookie_val)
+        if data is None:
+            return False
+        now = float(time.time() if now_s is None else now_s)
+        with self._session_lock:
+            expired = [k for k, exp in self._revoked_sids.items() if exp <= now]
+            for k in expired:
+                self._revoked_sids.pop(k, None)
+            self._revoked_sids[data['sid']] = float(data['exp'])
+        return True
 
     def _save_validated_file(self, data, orig_name, *, kind):
         if not data:
@@ -578,11 +699,100 @@ class StaffNotificationStore:
             self._purge_thread.join(timeout=timeout)
 
 
+PWA_MANIFEST_JSON = json.dumps(
+    {
+        'name': 'ココ介護',
+        'short_name': 'ココ介護',
+        'start_url': '/',
+        'scope': '/',
+        'display': 'standalone',
+        'background_color': '#ffffff',
+        'theme_color': '#2563a0',
+        'icons': [
+            {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'},
+            {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
+        ],
+    },
+    ensure_ascii=False,
+    indent=2,
+)
+
+PWA_SW_JS = """self.addEventListener('install', (event) => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+// Do not cache person images, recorded audio, auth tokens, or notification API responses.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({type: 'window', includeUncontrolled: true}).then((list) => {
+      for (const client of list) {
+        if ('focus' in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow('/');
+      return undefined;
+    })
+  );
+});
+"""
+
+_PWA_ICON_CACHE = {}
+
+
+def _make_pwa_icon_png(size):
+    """Generate a minimal solid blue (#2563a0) PNG icon with a centered white cross."""
+    size = int(size)
+    if size in _PWA_ICON_CACHE:
+        return _PWA_ICON_CACHE[size]
+    bg = bytes((0x25, 0x63, 0xA0))
+    fg = bytes((0xFF, 0xFF, 0xFF))
+    arm_half = max(1, size // 10)
+    span_lo = size // 4
+    span_hi = size - span_lo
+    mid = size // 2
+    rows = []
+    bg_row = b'\x00' + bg * size
+    for y in range(size):
+        in_v = (span_lo <= y < span_hi)
+        in_h = (mid - arm_half <= y < mid + arm_half)
+        if not in_v and not in_h:
+            rows.append(bg_row)
+            continue
+        buf = bytearray(1 + size * 3)
+        buf[0] = 0
+        for x in range(size):
+            px = fg if ((in_v and mid - arm_half <= x < mid + arm_half) or (in_h and span_lo <= x < span_hi)) else bg
+            off = 1 + x * 3
+            buf[off:off + 3] = px
+        rows.append(bytes(buf))
+    raw = b''.join(rows)
+
+    def _chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', crc)
+
+    ihdr = struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)
+    png = (
+        b'\x89PNG\r\n\x1a\n'
+        + _chunk(b'IHDR', ihdr)
+        + _chunk(b'IDAT', zlib.compress(raw, level=6))
+        + _chunk(b'IEND', b'')
+    )
+    _PWA_ICON_CACHE[size] = png
+    return png
+
+
 SMARTPHONE_HTML = """<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#2563a0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <title>ココ介護 職員向け通知</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #1f2937; }
@@ -595,6 +805,10 @@ SMARTPHONE_HTML = """<!DOCTYPE html>
   .notice-bar { background: #eef2ff; border-left: 4px solid #3b82f6; padding: 8px 10px; font-size: 0.82rem; margin-bottom: 12px; }
   .auth-box { background: #fff; padding: 12px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 12px; display: flex; gap: 8px; }
   .auth-box input { flex: 1; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+  .btn-logout { background: #64748b; color: #fff; }
+  .alert-bar { background: #fff; padding: 10px 12px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.84rem; }
+  .alert-status { color: #475569; }
+  .btn-alert { background: #2563a0; color: #fff; padding: 7px 12px; font-size: 0.84rem; }
   .btn { border: none; border-radius: 8px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
   .btn-primary { background: #2563eb; color: #fff; }
   .btn-resume { background: #059669; color: #fff; width: 100%; margin-top: 8px; font-size: 1rem; }
@@ -623,6 +837,11 @@ SMARTPHONE_HTML = """<!DOCTYPE html>
   <div class="auth-box">
     <input id="token-input" type="password" placeholder="認証トークンを入力">
     <button class="btn btn-primary" onclick="saveToken()">接続</button>
+    <button class="btn btn-logout" id="logout-btn" onclick="logout()">ログアウト</button>
+  </div>
+  <div class="alert-bar">
+    <span class="alert-status" id="alert-status">新着通知（音・振動）: タップで有効化</span>
+    <button class="btn btn-alert" id="alert-enable-btn" onclick="enableAlertsFromUserGesture()">通知音・振動を有効化</button>
   </div>
   <section>
     <h2 style="font-size:0.95rem;margin:8px 0;">最新の通知</h2>
@@ -634,18 +853,304 @@ SMARTPHONE_HTML = """<!DOCTYPE html>
   </section>
 </main>
 <script>
-let authToken = sessionStorage.getItem('care_token') || '';
+function clearLegacyStoredToken() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (typeof localStorage.removeItem === 'function') localStorage.removeItem('care_token');
+      else if (typeof localStorage.setItem === 'function') localStorage.setItem('care_token', '');
+    }
+  } catch (e) {}
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (typeof sessionStorage.removeItem === 'function') sessionStorage.removeItem('care_token');
+      else if (typeof sessionStorage.setItem === 'function') sessionStorage.setItem('care_token', '');
+    }
+  } catch (e) {}
+}
+clearLegacyStoredToken();
+let sessionActive = true;
+let authGeneration = 0;
+let pollInFlightGen = -1;
+let pollInFlightPromise = null;
 let mapMeta = null;
 let lastItems = [];
 const cardStore = new Map();
-document.getElementById('token-input').value = authToken;
-function saveToken() {
-  authToken = document.getElementById('token-input').value.trim();
-  sessionStorage.setItem('care_token', authToken);
-  pollAll();
+let audioCtx = null;
+let swRegPromise = null;
+let alertBaselineReady = false;
+const MAX_SEEN_ALERT_KEYS = 500;
+const seenAlertKeys = new Set();
+let maxSeenNumericId = 0;
+const NORMAL_NOTES = [[880, 0, 0.4], [1175, 0.25, 0.4]];
+const FALL_NOTES = [
+  [1047, 0, 0.16], [1319, 0.18, 0.16], [1568, 0.36, 0.3],
+  [1047, 0.85, 0.16], [1319, 1.03, 0.16], [1568, 1.21, 0.3],
+];
+const NORMAL_VIBRATE = [400, 200, 400];
+const FALL_VIBRATE = [400, 200, 400, 200, 400];
+
+function resetAlertState() {
+  alertBaselineReady = false;
+  seenAlertKeys.clear();
+  maxSeenNumericId = 0;
 }
-function authHeaders() {
-  return authToken ? {'X-Care-Token': authToken} : {};
+function clearSensitiveDisplay(emptyLatestText) {
+  for (const entry of cardStore.values()) {
+    try {
+      const a = entry.el.querySelector('audio');
+      if (a) {
+        if (typeof a.pause === 'function') a.pause();
+        if (typeof a.removeAttribute === 'function') a.removeAttribute('src');
+        if (typeof a.load === 'function') a.load();
+      }
+    } catch (e) {}
+    if (entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+  }
+  cardStore.clear();
+  mapMeta = null;
+  lastItems = [];
+  const latestEl = document.getElementById('latest');
+  const historyEl = document.getElementById('history');
+  if (latestEl) syncContainer(latestEl, [], emptyLatestText || '通知はまだありません', null);
+  if (historyEl) syncContainer(historyEl, [], '履歴なし', null);
+  const pill = document.getElementById('robot-status');
+  if (pill) {
+    pill.textContent = '状態: 未確認';
+    pill.classList.toggle('stale', false);
+  }
+}
+function registerServiceWorker() {
+  try {
+    if (swRegPromise) return swRegPromise;
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+      swRegPromise = navigator.serviceWorker.register('/sw.js').catch(() => null);
+      return swRegPromise;
+    }
+  } catch (e) {}
+  return Promise.resolve(null);
+}
+function ensureAudioContext() {
+  try {
+    if (audioCtx) return audioCtx;
+    const Ctor = (typeof AudioContext !== 'undefined' ? AudioContext : (typeof webkitAudioContext !== 'undefined' ? webkitAudioContext : null));
+    if (!Ctor) return null;
+    audioCtx = new Ctor();
+    return audioCtx;
+  } catch (e) {
+    return null;
+  }
+}
+function updateAlertStatusUI() {
+  const stEl = document.getElementById('alert-status');
+  const btnEl = document.getElementById('alert-enable-btn');
+  if (!stEl) return;
+  const audioReady = Boolean(audioCtx && audioCtx.state === 'running');
+  const notifPerm = (typeof Notification !== 'undefined' && Notification.permission) ? Notification.permission : 'unsupported';
+  if (audioReady && notifPerm === 'granted') {
+    stEl.textContent = '新着通知（音・振動・OS通知）: 有効';
+    if (btnEl) btnEl.textContent = '通知を再確認';
+  } else if (audioReady) {
+    stEl.textContent = notifPerm === 'denied'
+      ? '新着通知（音・振動）: 有効（OS通知は端末設定で拒否）'
+      : '新着通知（音・振動）: 有効';
+    if (btnEl) btnEl.textContent = '通知を有効化';
+  } else {
+    stEl.textContent = '新着通知（音・振動）: タップで有効化（ブラウザ制約）';
+    if (btnEl) btnEl.textContent = '通知音・振動を有効化';
+  }
+}
+async function enableAlertsFromUserGesture() {
+  try {
+    const ctx = ensureAudioContext();
+    if (ctx && typeof ctx.resume === 'function' && ctx.state !== 'running') {
+      await ctx.resume();
+    }
+  } catch (e) {}
+  try {
+    await registerServiceWorker();
+  } catch (e) {}
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default' && typeof Notification.requestPermission === 'function') {
+      await Notification.requestPermission();
+    }
+  } catch (e) {}
+  updateAlertStatusUI();
+}
+function playAlertSound(isFall) {
+  try {
+    const ctx = ensureAudioContext();
+    if (!ctx) return false;
+    if (typeof ctx.resume === 'function' && ctx.state === 'suspended') {
+      try { ctx.resume(); } catch (e) {}
+    }
+    const now = ctx.currentTime;
+    const notes = isFall ? FALL_NOTES : NORMAL_NOTES;
+    notes.forEach(([freq, offset, duration]) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const t = now + offset;
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.4, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + duration);
+    });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function triggerAlertVibration(isFall) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(isFall ? FALL_VIBRATE : NORMAL_VIBRATE);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+async function showOsNotification(item) {
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+    let reg = await registerServiceWorker();
+    if (!reg && typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.ready) {
+      reg = await navigator.serviceWorker.ready;
+    }
+    if (!reg || typeof reg.showNotification !== 'function') return false;
+    const isFall = Boolean(item.fall_suspect || item.notification_type === 'fall_suspect');
+    const title = isFall ? '【緊急・転倒疑い】ココ介護' : '【見守り通知】ココ介護';
+    const body = isFall
+      ? '転倒の疑いがあります。至急確認してください。'
+      : `人物を検知しました（人数: ${item.person_count ?? 1}名）`;
+    const tag = `care-${item.encounter_id || itemKey(item)}-${item.notification_type || 'normal'}`;
+    await reg.showNotification(title, {
+      body,
+      icon: '/icon-192.png',
+      silent: true,
+      tag,
+    });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function isAlertAlreadySeen(item) {
+  const k = itemKey(item);
+  if (seenAlertKeys.has(k)) return true;
+  if (item && item.id != null) {
+    const n = Number(item.id);
+    if (Number.isFinite(n) && n > 0 && n <= maxSeenNumericId) return true;
+  }
+  return false;
+}
+function rememberAlertKey(item) {
+  const k = itemKey(item);
+  if (seenAlertKeys.has(k)) seenAlertKeys.delete(k);
+  seenAlertKeys.add(k);
+  if (item && item.id != null) {
+    const n = Number(item.id);
+    if (Number.isFinite(n) && n > maxSeenNumericId) maxSeenNumericId = n;
+  }
+  while (seenAlertKeys.size > MAX_SEEN_ALERT_KEYS) {
+    const oldest = seenAlertKeys.values().next().value;
+    seenAlertKeys.delete(oldest);
+  }
+}
+function handleNewNotificationAlerts(items) {
+  const list = items || [];
+  if (!alertBaselineReady) {
+    for (const item of list) rememberAlertKey(item);
+    alertBaselineReady = true;
+    return;
+  }
+  const newItems = [];
+  for (const item of list) {
+    if (!isAlertAlreadySeen(item)) {
+      newItems.push(item);
+    }
+  }
+  for (const item of list) {
+    rememberAlertKey(item);
+  }
+  if (!newItems.length) return;
+  const anyFall = newItems.some(it => Boolean(it.fall_suspect || it.notification_type === 'fall_suspect'));
+  playAlertSound(anyFall);
+  triggerAlertVibration(anyFall);
+  for (const item of newItems) {
+    showOsNotification(item);
+  }
+}
+const _initTokInp = document.getElementById('token-input');
+if (_initTokInp) _initTokInp.value = '';
+function handleUnauthorized(myGen) {
+  if (myGen !== authGeneration) return;
+  sessionActive = false;
+  resetAlertState();
+  clearSensitiveDisplay('認証が必要です');
+  const pill = document.getElementById('robot-status');
+  if (pill) {
+    pill.textContent = '状態: 認証エラー（トークンを入力して接続してください）';
+    pill.classList.add('stale');
+  }
+}
+async function logout() {
+  authGeneration += 1;
+  sessionActive = false;
+  clearLegacyStoredToken();
+  const inp = document.getElementById('token-input');
+  if (inp) inp.value = '';
+  resetAlertState();
+  clearSensitiveDisplay('ログアウト済み');
+  try {
+    await fetch('/api/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Care-CSRF': '1'},
+      body: '{}',
+    });
+  } catch (e) {}
+}
+async function saveToken() {
+  const inp = document.getElementById('token-input');
+  const nextTok = inp ? inp.value.trim() : '';
+  if (!nextTok) {
+    await logout();
+    return;
+  }
+  authGeneration += 1;
+  const myGen = authGeneration;
+  sessionActive = false;
+  clearLegacyStoredToken();
+  resetAlertState();
+  clearSensitiveDisplay('接続中...');
+  enableAlertsFromUserGesture();
+  try {
+    const res = await fetch('/api/session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-Care-CSRF': '1'},
+      body: JSON.stringify({token: nextTok}),
+    });
+    if (myGen !== authGeneration) return;
+    if (!res.ok) {
+      handleUnauthorized(myGen);
+      return;
+    }
+    if (inp) inp.value = '';
+    sessionActive = true;
+    await pollAll();
+  } catch (e) {
+    if (myGen !== authGeneration) return;
+    const pill = document.getElementById('robot-status');
+    if (pill) {
+      pill.textContent = '状態: サーバー通信エラー';
+      pill.classList.add('stale');
+    }
+  }
 }
 function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -653,9 +1158,13 @@ function escapeHtml(s) {
 async function requestResume(encId) {
   const res = await fetch('/api/resume', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json', ...authHeaders()},
+    credentials: 'same-origin',
+    headers: {'Content-Type': 'application/json', 'X-Care-CSRF': '1'},
     body: JSON.stringify({encounter_id: encId, operator: 'staff_browser'})
   });
+  if (res.status === 401) {
+    handleUnauthorized(authGeneration);
+  }
   const data = await res.json();
   alert(res.ok ? (data.note || '再開要求を送信しました') : ('再開要求失敗: ' + (data.error || res.status)));
 }
@@ -674,12 +1183,12 @@ function buildCardParts(item, isLatest) {
   const metaHtml = `発見時刻: ${escapeHtml(item.detected_at_iso)} / 人数: ${escapeHtml(item.person_count)}名 / 位置: ${escapeHtml(posText)}`;
   let imgHtml = '';
   if (item.staff_image_url) {
-    imgHtml = `<img class="person" src="${item.staff_image_url}?token=${encodeURIComponent(authToken)}" alt="人物画像">`;
+    imgHtml = `<img class="person" src="${escapeHtml(item.staff_image_url)}" alt="人物画像">`;
   } else if (item.image_status !== 'not_applicable') {
     const imgReason = item.image_error_message || item.image_error || '職員向け画像を取得できませんでした。';
     imgHtml = `<div class="meta media-missing">画像なし: ${escapeHtml(imgReason)}</div>`;
   }
-  const audioSrc = item.audio_url ? `${item.audio_url}?token=${encodeURIComponent(authToken)}` : '';
+  const audioSrc = item.audio_url ? String(item.audio_url) : '';
   let audioFallbackHtml = '';
   if (!audioSrc && item.audio_status && item.audio_status !== 'not_applicable') {
     audioFallbackHtml = `<div class="meta">音声状態: ${escapeHtml(item.audio_status)} (${escapeHtml(item.audio_error || '')})</div>`;
@@ -688,7 +1197,7 @@ function buildCardParts(item, isLatest) {
   if (mapMeta && item.map_pixel && item.map_pixel.in_bounds) {
     const leftPct = (item.map_pixel.px / mapMeta.width * 100).toFixed(2);
     const topPct = (item.map_pixel.py / mapMeta.height * 100).toFixed(2);
-    mapHtml = `<div class="map-wrap"><img src="/api/map/image?token=${encodeURIComponent(authToken)}" alt="地図"><div class="pin" style="left:${leftPct}%;top:${topPct}%;"></div></div>`;
+    mapHtml = `<div class="map-wrap"><img src="/api/map/image" alt="地図"><div class="pin" style="left:${leftPct}%;top:${topPct}%;"></div></div>`;
   }
   const resumeHtml = isLatest ? `<button class="btn btn-resume" onclick="requestResume('${escapeHtml(item.encounter_id)}')">巡回再開を要求（安全確認後に再開）</button>` : '';
   return {isFall, headHtml, metaHtml, imgHtml, audioSrc, audioFallbackHtml, mapHtml, resumeHtml};
@@ -833,29 +1342,69 @@ function reconcileNotifications(items) {
   syncContainer(latestEl, latestCards, '通知はまだありません', pausedTimes);
   syncContainer(historyEl, historyCards, '履歴なし', pausedTimes);
 }
-async function pollAll() {
-  if (!authToken) return;
+function pollAll() {
+  if (!sessionActive) return Promise.resolve();
+  const myGen = authGeneration;
+  if (pollInFlightGen === myGen && pollInFlightPromise) return pollInFlightPromise;
+  pollInFlightGen = myGen;
+  const p = _runPoll(myGen).finally(() => {
+    if (pollInFlightGen === myGen) {
+      pollInFlightGen = -1;
+      pollInFlightPromise = null;
+    }
+  });
+  pollInFlightPromise = p;
+  return p;
+}
+async function _runPoll(myGen) {
+  const fetchOpts = {credentials: 'same-origin'};
   try {
     if (!mapMeta) {
-      const mr = await fetch('/api/map', {headers: authHeaders()});
-      if (mr.ok) { const md = await mr.json(); if (md.available) mapMeta = md; }
+      const mr = await fetch('/api/map', fetchOpts);
+      if (myGen !== authGeneration) return;
+      if (mr.status === 401) {
+        handleUnauthorized(myGen);
+        return;
+      }
+      if (mr.ok) {
+        const md = await mr.json();
+        if (myGen !== authGeneration) return;
+        if (md.available) mapMeta = md;
+      }
     }
     const pill = document.getElementById('robot-status');
-    const sr = await fetch('/api/status', {headers: authHeaders()});
+    const sr = await fetch('/api/status', fetchOpts);
+    if (myGen !== authGeneration) return;
+    if (sr.status === 401) {
+      handleUnauthorized(myGen);
+      return;
+    }
     if (sr.ok) {
       const st = await sr.json();
+      if (myGen !== authGeneration) return;
       const label = st.display_status || `${st.phase} (${st.detail || ''})`;
-      pill.textContent = `状態: ${label}`;
-      pill.classList.toggle('stale', Boolean(st.stale || st.connection_state !== 'connected'));
-    } else {
+      if (pill) {
+        pill.textContent = `状態: ${label}`;
+        pill.classList.toggle('stale', Boolean(st.stale || st.connection_state !== 'connected'));
+      }
+    } else if (pill) {
       pill.textContent = '状態: サーバー応答エラー';
       pill.classList.add('stale');
     }
-    const nr = await fetch('/api/notifications', {headers: authHeaders()});
+    const nr = await fetch('/api/notifications', fetchOpts);
+    if (myGen !== authGeneration) return;
+    if (nr.status === 401) {
+      handleUnauthorized(myGen);
+      return;
+    }
     if (!nr.ok) return;
     const data = await nr.json();
-    reconcileNotifications(data.notifications || []);
+    if (myGen !== authGeneration) return;
+    const list = data.notifications || [];
+    reconcileNotifications(list);
+    handleNewNotificationAlerts(list);
   } catch (e) {
+    if (myGen !== authGeneration) return;
     const pill = document.getElementById('robot-status');
     if (pill) {
       pill.textContent = '状態: サーバー通信エラー';
@@ -863,6 +1412,23 @@ async function pollAll() {
     }
   }
 }
+registerServiceWorker();
+updateAlertStatusUI();
+try {
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const resumeOnGesture = () => {
+      try {
+        const ctx = ensureAudioContext();
+        if (ctx && typeof ctx.resume === 'function' && ctx.state === 'suspended') {
+          ctx.resume().then(() => updateAlertStatusUI()).catch(() => {});
+        } else {
+          updateAlertStatusUI();
+        }
+      } catch (e) {}
+    };
+    document.addEventListener('pointerdown', resumeOnGesture, {passive: true});
+  }
+} catch (e) {}
 setInterval(pollAll, 3000);
 pollAll();
 </script>
@@ -871,16 +1437,79 @@ pollAll();
 """
 
 
-def _extract_token(headers, query_token=None):
+def _extract_header_token(headers):
     tok = headers.get('X-Care-Token') or headers.get('x-care-token')
     if tok:
-        return tok.strip()
+        return str(tok).strip()
     auth = headers.get('Authorization') or headers.get('authorization') or ''
-    if auth.lower().startswith('bearer '):
-        return auth[7:].strip()
+    if str(auth).lower().startswith('bearer '):
+        return str(auth)[7:].strip()
+    return ''
+
+
+def _extract_token(headers, query_token=None):
+    tok = _extract_header_token(headers)
+    if tok:
+        return tok
     if query_token:
         return str(query_token).strip()
     return ''
+
+
+def _extract_cookie(cookie_header, name=SESSION_COOKIE_NAME):
+    if not cookie_header or not isinstance(cookie_header, str):
+        return ''
+    for part in cookie_header.split(';'):
+        if '=' not in part:
+            continue
+        k, v = part.split('=', 1)
+        if k.strip() == name:
+            return v.strip()
+    return ''
+
+
+def _is_https_request(headers, scheme='http'):
+    if str(scheme or '').lower() == 'https':
+        return True
+    proto = headers.get('X-Forwarded-Proto') or headers.get('x-forwarded-proto') or ''
+    first = str(proto).split(',', 1)[0].strip().lower()
+    return first == 'https'
+
+
+def _build_set_cookie(value, *, max_age, secure):
+    parts = [
+        f'{SESSION_COOKIE_NAME}={value}',
+        'HttpOnly',
+        'SameSite=Strict',
+        'Path=/',
+        f'Max-Age={int(max_age)}',
+    ]
+    if secure:
+        parts.append('Secure')
+    return '; '.join(parts)
+
+
+def _check_csrf(headers, *, host='', require_csrf_header=True, require_json=True):
+    """Verify same-origin CSRF protections for state-changing browser endpoints."""
+    sfs = (headers.get('Sec-Fetch-Site') or headers.get('sec-fetch-site') or '').strip().lower()
+    if sfs and sfs not in ('same-origin', 'none'):
+        return 'forbidden cross-site request'
+    origin = (headers.get('Origin') or headers.get('origin') or '').strip()
+    if origin:
+        parsed = urlparse(origin)
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            return 'invalid origin'
+        if host and parsed.netloc.lower() != str(host).strip().lower():
+            return 'origin mismatch'
+    if require_csrf_header:
+        csrf_hdr = (headers.get('X-Care-CSRF') or headers.get('x-care-csrf') or '').strip()
+        if csrf_hdr != '1':
+            return 'missing csrf header'
+    if require_json:
+        ctype = (headers.get('Content-Type') or headers.get('content-type') or '').strip().lower()
+        if not ctype.startswith('application/json'):
+            return 'json content-type required'
+    return None
 
 
 def _parse_multipart_raw(content_type, body_bytes):
@@ -927,14 +1556,16 @@ def _parse_byte_range(range_header, total):
     return None
 
 
-def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_days=7,
-               status_stale_s=30.0, auto_purge_on_start=True):
+def create_app(db_path, media_dir, *, auth_token=None, robot_auth_token=None,
+               external_mode=False, session_ttl_s=DEFAULT_SESSION_TTL_S,
+               map_yaml=None, retention_days=7, status_stale_s=30.0, auto_purge_on_start=True):
     """Create the native Python Flask staff notification web app."""
     from flask import Flask, Response, jsonify, request, send_file
 
     store = StaffNotificationStore(
-        db_path, media_dir, auth_token=auth_token, map_yaml=map_yaml,
-        retention_days=retention_days, status_stale_s=status_stale_s,
+        db_path, media_dir, auth_token=auth_token, robot_auth_token=robot_auth_token,
+        external_mode=external_mode, session_ttl_s=session_ttl_s,
+        map_yaml=map_yaml, retention_days=retention_days, status_stale_s=status_stale_s,
     )
     if auto_purge_on_start:
         store.purge_expired()
@@ -942,24 +1573,95 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
     app.config['STAFF_STORE'] = store
     app.config['MAX_CONTENT_LENGTH'] = MAX_IMAGE_BYTES + MAX_AUDIO_BYTES + 2 * 1024 * 1024
 
-    def require_auth():
+    def _staff_auth_kind():
+        cookie_val = _extract_cookie(request.headers.get('Cookie', ''))
+        if cookie_val and store.verify_session_cookie(cookie_val):
+            return 'cookie'
+        if store.external_mode:
+            return None
         tok = _extract_token(request.headers, request.args.get('token'))
-        if not store.check_auth(tok):
+        if store.check_auth(tok):
+            return 'token'
+        return None
+
+    def require_staff_auth():
+        kind = _staff_auth_kind()
+        if kind is None:
+            return None, (jsonify(accepted=False, error='unauthorized'), 401)
+        return kind, None
+
+    def require_robot_auth():
+        tok = _extract_header_token(request.headers)
+        if not store.check_robot_auth(tok):
             return jsonify(accepted=False, error='unauthorized'), 401
         return None
+
+    def _cookie_secure():
+        return store.external_mode or _is_https_request(request.headers, request.scheme)
+
+    @app.after_request
+    def _add_api_no_store(resp):
+        if request.path.startswith('/api/') and request.path != '/api/health':
+            resp.headers['Cache-Control'] = 'no-store'
+            resp.headers['Pragma'] = 'no-cache'
+        return resp
 
     @app.route('/', methods=['GET'])
     def index():
         return Response(SMARTPHONE_HTML, mimetype='text/html; charset=utf-8')
+
+    @app.route('/manifest.webmanifest', methods=['GET'])
+    def manifest():
+        return Response(PWA_MANIFEST_JSON, mimetype='application/manifest+json; charset=utf-8')
+
+    @app.route('/sw.js', methods=['GET'])
+    def service_worker():
+        resp = Response(PWA_SW_JS, mimetype='application/javascript; charset=utf-8')
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
+
+    @app.route('/icon-192.png', methods=['GET'])
+    def icon_192():
+        return Response(_make_pwa_icon_png(192), mimetype='image/png')
+
+    @app.route('/icon-512.png', methods=['GET'])
+    def icon_512():
+        return Response(_make_pwa_icon_png(512), mimetype='image/png')
 
     @app.route('/api/health', methods=['GET'])
     def health():
         return jsonify(ok=True, backend='flask', retention_days=store.retention_days,
                        journal_mode=store.journal_mode, status_stale_s=store.status_stale_s)
 
+    @app.route('/api/session', methods=['POST'])
+    def create_session():
+        csrf_err = _check_csrf(request.headers, host=request.host, require_csrf_header=True, require_json=True)
+        if csrf_err:
+            return jsonify(authenticated=False, error=csrf_err), 403
+        data = request.get_json(silent=True)
+        tok = data.get('token', '') if isinstance(data, dict) else ''
+        if not store.check_auth(tok):
+            return jsonify(authenticated=False, error='unauthorized'), 401
+        cookie_val, max_age = store.create_session_cookie()
+        resp = jsonify(authenticated=True, ttl_s=max_age)
+        resp.headers['Set-Cookie'] = _build_set_cookie(cookie_val, max_age=max_age, secure=_cookie_secure())
+        return resp, 200
+
+    @app.route('/api/logout', methods=['POST'])
+    def logout_session():
+        csrf_err = _check_csrf(request.headers, host=request.host, require_csrf_header=True, require_json=True)
+        if csrf_err:
+            return jsonify(authenticated=False, error=csrf_err), 403
+        cookie_val = _extract_cookie(request.headers.get('Cookie', ''))
+        if cookie_val:
+            store.revoke_session_cookie(cookie_val)
+        resp = jsonify(authenticated=False)
+        resp.headers['Set-Cookie'] = _build_set_cookie('', max_age=0, secure=_cookie_secure())
+        return resp, 200
+
     @app.route('/api/notifications', methods=['POST'])
     def post_notification():
-        err = require_auth()
+        err = require_robot_auth()
         if err is not None:
             return err
         try:
@@ -984,7 +1686,7 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/notifications', methods=['GET'])
     def list_notifications():
-        err = require_auth()
+        _, err = require_staff_auth()
         if err is not None:
             return err
         after_id = request.args.get('after_id', '0')
@@ -992,7 +1694,7 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/media/<filename>', methods=['GET'])
     def get_media(filename):
-        err = require_auth()
+        _, err = require_staff_auth()
         if err is not None:
             return err
         path = store.get_media_path(filename)
@@ -1017,7 +1719,7 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/map', methods=['GET'])
     def get_map_meta():
-        err = require_auth()
+        _, err = require_staff_auth()
         if err is not None:
             return err
         if not store.map_meta:
@@ -1032,7 +1734,7 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/map/image', methods=['GET'])
     def get_map_image():
-        err = require_auth()
+        _, err = require_staff_auth()
         if err is not None:
             return err
         if not store.map_meta:
@@ -1041,19 +1743,29 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/status', methods=['GET', 'POST'])
     def robot_status():
-        err = require_auth()
-        if err is not None:
-            return err
         if request.method == 'POST':
+            err = require_robot_auth()
+            if err is not None:
+                return err
             data = request.get_json(silent=True) or {}
             return jsonify(store.update_status(data.get('phase', 'unknown'), data.get('detail', '')))
+        _, err = require_staff_auth()
+        if err is not None:
+            return err
         return jsonify(store.get_status())
 
     @app.route('/api/resume', methods=['POST'])
     def post_resume():
-        err = require_auth()
+        auth_kind, err = require_staff_auth()
         if err is not None:
             return err
+        need_csrf_hdr = (auth_kind == 'cookie') or store.external_mode
+        csrf_err = _check_csrf(
+            request.headers, host=request.host,
+            require_csrf_header=need_csrf_hdr, require_json=True,
+        )
+        if csrf_err:
+            return jsonify(accepted=False, error=csrf_err), 403
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or not data.get('operator'):
             return jsonify(accepted=False, error='operator is required'), 400
@@ -1071,14 +1783,14 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
 
     @app.route('/api/resume/pending', methods=['GET'])
     def get_pending_resumes():
-        err = require_auth()
+        err = require_robot_auth()
         if err is not None:
             return err
         return jsonify(requests=store.list_resume_requests(status='requested'))
 
     @app.route('/api/resume/<int:req_id>/ack', methods=['POST'])
     def ack_resume(req_id):
-        err = require_auth()
+        err = require_robot_auth()
         if err is not None:
             return err
         data = request.get_json(silent=True) or {}
@@ -1093,29 +1805,40 @@ def create_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_
     return app
 
 
-def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, retention_days=7,
-                    status_stale_s=30.0, auto_purge_on_start=True):
+def create_wsgi_app(db_path, media_dir, *, auth_token=None, robot_auth_token=None,
+                    external_mode=False, session_ttl_s=DEFAULT_SESSION_TTL_S,
+                    map_yaml=None, retention_days=7, status_stale_s=30.0, auto_purge_on_start=True):
     """Return Flask WSGI app if Flask is installed, else a zero-dependency stdlib WSGI equivalent."""
     try:
-        return create_app(db_path, media_dir, auth_token=auth_token, map_yaml=map_yaml,
-                          retention_days=retention_days, status_stale_s=status_stale_s,
-                          auto_purge_on_start=auto_purge_on_start)
+        return create_app(db_path, media_dir, auth_token=auth_token, robot_auth_token=robot_auth_token,
+                          external_mode=external_mode, session_ttl_s=session_ttl_s,
+                          map_yaml=map_yaml, retention_days=retention_days,
+                          status_stale_s=status_stale_s, auto_purge_on_start=auto_purge_on_start)
     except ImportError:
         pass
 
     from urllib.parse import parse_qs
 
     store = StaffNotificationStore(
-        db_path, media_dir, auth_token=auth_token, map_yaml=map_yaml,
-        retention_days=retention_days, status_stale_s=status_stale_s,
+        db_path, media_dir, auth_token=auth_token, robot_auth_token=robot_auth_token,
+        external_mode=external_mode, session_ttl_s=session_ttl_s,
+        map_yaml=map_yaml, retention_days=retention_days, status_stale_s=status_stale_s,
     )
     if auto_purge_on_start:
         store.purge_expired()
 
-    def _json_resp(start_response, status_line, obj):
+    def _json_resp(start_response, status_line, obj, *, no_store=True, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
-        start_response(status_line, [('Content-Type', 'application/json; charset=utf-8'),
-                                     ('Content-Length', str(len(body)))])
+        hdrs = [
+            ('Content-Type', 'application/json; charset=utf-8'),
+            ('Content-Length', str(len(body))),
+        ]
+        if no_store:
+            hdrs.append(('Cache-Control', 'no-store'))
+            hdrs.append(('Pragma', 'no-cache'))
+        if extra_headers:
+            hdrs.extend(extra_headers)
+        start_response(status_line, hdrs)
         return [body]
 
     def app(environ, start_response):
@@ -1125,25 +1848,105 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, reten
         headers = {
             'X-Care-Token': environ.get('HTTP_X_CARE_TOKEN', ''),
             'Authorization': environ.get('HTTP_AUTHORIZATION', ''),
+            'Cookie': environ.get('HTTP_COOKIE', ''),
+            'Origin': environ.get('HTTP_ORIGIN', ''),
+            'Sec-Fetch-Site': environ.get('HTTP_SEC_FETCH_SITE', ''),
+            'X-Care-CSRF': environ.get('HTTP_X_CARE_CSRF', ''),
+            'X-Forwarded-Proto': environ.get('HTTP_X_FORWARDED_PROTO', ''),
+            'Content-Type': environ.get('CONTENT_TYPE', ''),
         }
+        host_hdr = environ.get('HTTP_HOST', '')
+        scheme = environ.get('wsgi.url_scheme', 'http')
         q_tok = (qs.get('token') or [''])[0]
+        cookie_secure = store.external_mode or _is_https_request(headers, scheme)
+
+        def _staff_auth_kind():
+            cookie_val = _extract_cookie(headers.get('Cookie', ''))
+            if cookie_val and store.verify_session_cookie(cookie_val):
+                return 'cookie'
+            if store.external_mode:
+                return None
+            tok = _extract_token(headers, q_tok)
+            if store.check_auth(tok):
+                return 'token'
+            return None
+
+        def _is_robot_authed():
+            return store.check_robot_auth(_extract_header_token(headers))
 
         if path == '/' and method == 'GET':
             body = SMARTPHONE_HTML.encode('utf-8')
             start_response('200 OK', [('Content-Type', 'text/html; charset=utf-8'),
                                       ('Content-Length', str(len(body)))])
             return [body]
+        if path == '/manifest.webmanifest' and method == 'GET':
+            body = PWA_MANIFEST_JSON.encode('utf-8')
+            start_response('200 OK', [('Content-Type', 'application/manifest+json; charset=utf-8'),
+                                      ('Content-Length', str(len(body)))])
+            return [body]
+        if path == '/sw.js' and method == 'GET':
+            body = PWA_SW_JS.encode('utf-8')
+            start_response('200 OK', [('Content-Type', 'application/javascript; charset=utf-8'),
+                                      ('Cache-Control', 'no-cache'),
+                                      ('Content-Length', str(len(body)))])
+            return [body]
+        if path in ('/icon-192.png', '/icon-512.png') and method == 'GET':
+            body = _make_pwa_icon_png(192 if path.endswith('192.png') else 512)
+            start_response('200 OK', [('Content-Type', 'image/png'),
+                                      ('Content-Length', str(len(body)))])
+            return [body]
         if path == '/api/health' and method == 'GET':
             return _json_resp(start_response, '200 OK', dict(
                 ok=True, backend='wsgi_stdlib', retention_days=store.retention_days,
                 journal_mode=store.journal_mode, status_stale_s=store.status_stale_s,
-            ))
-
-        if not store.check_auth(_extract_token(headers, q_tok)):
-            return _json_resp(start_response, '401 Unauthorized', dict(accepted=False, error='unauthorized'))
+            ), no_store=False)
 
         length = int(environ.get('CONTENT_LENGTH') or '0')
         raw_body = environ['wsgi.input'].read(length) if length > 0 else b''
+
+        if path == '/api/session' and method == 'POST':
+            csrf_err = _check_csrf(headers, host=host_hdr, require_csrf_header=True, require_json=True)
+            if csrf_err:
+                return _json_resp(start_response, '403 Forbidden', dict(authenticated=False, error=csrf_err))
+            try:
+                data = json.loads(raw_body.decode('utf-8') or '{}')
+            except Exception:
+                data = {}
+            tok = data.get('token', '') if isinstance(data, dict) else ''
+            if not store.check_auth(tok):
+                return _json_resp(start_response, '401 Unauthorized', dict(authenticated=False, error='unauthorized'))
+            cookie_val, max_age = store.create_session_cookie()
+            return _json_resp(
+                start_response, '200 OK', dict(authenticated=True, ttl_s=max_age),
+                extra_headers=[('Set-Cookie', _build_set_cookie(cookie_val, max_age=max_age, secure=cookie_secure))],
+            )
+
+        if path == '/api/logout' and method == 'POST':
+            csrf_err = _check_csrf(headers, host=host_hdr, require_csrf_header=True, require_json=True)
+            if csrf_err:
+                return _json_resp(start_response, '403 Forbidden', dict(authenticated=False, error=csrf_err))
+            cookie_val = _extract_cookie(headers.get('Cookie', ''))
+            if cookie_val:
+                store.revoke_session_cookie(cookie_val)
+            return _json_resp(
+                start_response, '200 OK', dict(authenticated=False),
+                extra_headers=[('Set-Cookie', _build_set_cookie('', max_age=0, secure=cookie_secure))],
+            )
+
+        is_robot_route = (
+            (path == '/api/notifications' and method == 'POST')
+            or (path == '/api/status' and method == 'POST')
+            or (path == '/api/resume/pending' and method == 'GET')
+            or (path.startswith('/api/resume/') and path.endswith('/ack') and method == 'POST')
+        )
+        staff_auth_kind = None
+        if is_robot_route:
+            if not _is_robot_authed():
+                return _json_resp(start_response, '401 Unauthorized', dict(accepted=False, error='unauthorized'))
+        else:
+            staff_auth_kind = _staff_auth_kind()
+            if staff_auth_kind is None:
+                return _json_resp(start_response, '401 Unauthorized', dict(accepted=False, error='unauthorized'))
 
         if path == '/api/notifications' and method == 'POST':
             try:
@@ -1186,12 +1989,16 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, reten
                     ('Accept-Ranges', 'bytes'),
                     ('Content-Range', f'bytes {start}-{end}/{total}'),
                     ('Content-Length', str(len(chunk))),
+                    ('Cache-Control', 'no-store'),
+                    ('Pragma', 'no-cache'),
                 ])
                 return [chunk]
             start_response('200 OK', [
                 ('Content-Type', ctype),
                 ('Accept-Ranges', 'bytes'),
                 ('Content-Length', str(total)),
+                ('Cache-Control', 'no-store'),
+                ('Pragma', 'no-cache'),
             ])
             return [data]
 
@@ -1207,7 +2014,12 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, reten
             if not store.map_meta:
                 return _json_resp(start_response, '404 Not Found', dict(error='map_not_configured'))
             data = Path(store.map_meta['image_path']).read_bytes()
-            start_response('200 OK', [('Content-Type', 'application/octet-stream'), ('Content-Length', str(len(data)))])
+            start_response('200 OK', [
+                ('Content-Type', 'application/octet-stream'),
+                ('Content-Length', str(len(data))),
+                ('Cache-Control', 'no-store'),
+                ('Pragma', 'no-cache'),
+            ])
             return [data]
 
         if path == '/api/status':
@@ -1217,6 +2029,13 @@ def create_wsgi_app(db_path, media_dir, *, auth_token=None, map_yaml=None, reten
             return _json_resp(start_response, '200 OK', store.get_status())
 
         if path == '/api/resume' and method == 'POST':
+            need_csrf_hdr = (staff_auth_kind == 'cookie') or store.external_mode
+            csrf_err = _check_csrf(
+                headers, host=host_hdr,
+                require_csrf_header=need_csrf_hdr, require_json=True,
+            )
+            if csrf_err:
+                return _json_resp(start_response, '403 Forbidden', dict(accepted=False, error=csrf_err))
             try:
                 data = json.loads(raw_body.decode('utf-8') or '{}')
             except Exception:
@@ -1342,20 +2161,35 @@ def main():
     parser.add_argument('--threads', type=int, default=8, help='WSGI worker threads (for waitress)')
     parser.add_argument('--server', choices=('auto', 'waitress', 'wsgi_threaded', 'flask_dev'), default='auto',
                         help='Server backend (auto=waitress if installed else threaded WSGI; flask_dev=local demo)')
+    parser.add_argument('--external-mode', action='store_true',
+                        help='Strict external exposure mode (requires distinct >=32-char CARE_NOTIFY_TOKEN & CARE_ROBOT_TOKEN, Secure Cookie, disables ?token=)')
+    parser.add_argument('--session-ttl-s', type=int, default=DEFAULT_SESSION_TTL_S,
+                        help=f'Staff session cookie TTL in seconds (default {DEFAULT_SESSION_TTL_S} = 7 days)')
     args = parser.parse_args()
+    external_mode = bool(args.external_mode) or (
+        os.environ.get('CARE_EXTERNAL_MODE', '').strip().lower() in ('1', 'true', 'yes')
+    )
     token = os.environ.get('CARE_NOTIFY_TOKEN', '').strip()
+    robot_token = os.environ.get('CARE_ROBOT_TOKEN', '').strip() or None
     if not token:
         raise SystemExit('ERROR: Set CARE_NOTIFY_TOKEN environment variable before starting server.')
-    if args.server == 'flask_dev':
-        app = create_app(
-            args.db, args.media_dir, auth_token=token, map_yaml=args.map_yaml,
-            retention_days=args.retention_days, status_stale_s=args.status_stale_s,
-        )
-    else:
-        app = create_wsgi_app(
-            args.db, args.media_dir, auth_token=token, map_yaml=args.map_yaml,
-            retention_days=args.retention_days, status_stale_s=args.status_stale_s,
-        )
+    try:
+        if args.server == 'flask_dev':
+            app = create_app(
+                args.db, args.media_dir, auth_token=token, robot_auth_token=robot_token,
+                external_mode=external_mode, session_ttl_s=args.session_ttl_s,
+                map_yaml=args.map_yaml, retention_days=args.retention_days,
+                status_stale_s=args.status_stale_s,
+            )
+        else:
+            app = create_wsgi_app(
+                args.db, args.media_dir, auth_token=token, robot_auth_token=robot_token,
+                external_mode=external_mode, session_ttl_s=args.session_ttl_s,
+                map_yaml=args.map_yaml, retention_days=args.retention_days,
+                status_stale_s=args.status_stale_s,
+            )
+    except ValueError as exc:
+        raise SystemExit(f'ERROR: {exc}')
     serve_wsgi(
         app, host=args.host, port=args.port, threads=args.threads,
         server_backend=args.server, purge_interval_s=args.purge_interval_s,

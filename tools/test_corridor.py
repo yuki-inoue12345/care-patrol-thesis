@@ -4136,3 +4136,1184 @@ def test_v17_staff_server_media_range_seek_support(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=2.0)
+
+
+def test_v18_staff_server_pwa_endpoints_no_store_and_range_headers(tmp_path):
+    """PWA endpoints work cleanly and sensitive APIs (incl. 200 and 206 media) set Cache-Control: no-store on both Flask and stdlib WSGI."""
+    import http.client as _hc
+    import io as _io
+    import json as _json
+    import struct as _struct
+    import threading as _threading
+    import wave as _wave
+    from corridor.notify import HttpStaffNotifier, build_staff_notification
+    from corridor.staff_server import create_threaded_wsgi_server, create_wsgi_app
+
+    tok = 'v18-pwa-token'
+    wav = tmp_path / 'range_nostore.wav'
+    buf = _io.BytesIO()
+    with _wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b'\x00\x01' * 4800)
+    raw_wav = buf.getvalue()
+    wav.write_bytes(raw_wav)
+
+    def _verify_server(base_url):
+        notifier = HttpStaffNotifier(f'{base_url}/api/notifications', auth_token=tok)
+        payload, _ = build_staff_notification(
+            encounter_id='enc-v18-ns', notification_type='normal',
+            staff_image_path=None, raw_image_path=None, audio_status='ok', audio_path=str(wav),
+        )
+        sent = notifier.send(payload, attachments={'audio_path': str(wav)})
+        assert sent['accepted'] is True
+
+        host_port = base_url.split('://', 1)[1]
+        conn = _hc.HTTPConnection(host_port, timeout=5)
+        try:
+            conn.request('GET', '/')
+            r_idx = conn.getresponse()
+            html = r_idx.read().decode('utf-8')
+            assert r_idx.status == 200
+            assert 'rel="manifest" href="/manifest.webmanifest"' in html
+            assert 'name="theme-color" content="#2563a0"' in html
+            assert 'rel="apple-touch-icon" href="/icon-192.png"' in html
+            assert 'onclick="logout()"' in html
+
+            conn.request('GET', '/manifest.webmanifest')
+            r_man = conn.getresponse()
+            man = _json.loads(r_man.read().decode('utf-8'))
+            assert r_man.status == 200
+            assert man['name'] == 'ココ介護' and man['start_url'] == '/' and man['display'] == 'standalone'
+            assert {(ic['src'], ic['sizes'], ic['type']) for ic in man['icons']} == {
+                ('/icon-192.png', '192x192', 'image/png'),
+                ('/icon-512.png', '512x512', 'image/png'),
+            }
+
+            conn.request('GET', '/sw.js')
+            r_sw = conn.getresponse()
+            sw_body = r_sw.read().decode('utf-8')
+            assert r_sw.status == 200
+            assert 'no-cache' in (r_sw.getheader('Cache-Control') or '')
+            assert 'notificationclick' in sw_body
+            assert 'caches.open' not in sw_body and 'cache.put' not in sw_body
+
+            for sz in (192, 512):
+                conn.request('GET', f'/icon-{sz}.png')
+                r_ic = conn.getresponse()
+                png = r_ic.read()
+                assert r_ic.status == 200
+                assert png[:8] == b'\x89PNG\r\n\x1a\n'
+                assert _struct.unpack('>II', png[16:24]) == (sz, sz)
+
+            # Sensitive APIs must stay 401 without token and carry Cache-Control: no-store.
+            for ep in ('/api/notifications', '/api/status', '/api/map'):
+                conn.request('GET', ep)
+                r_unauth = conn.getresponse()
+                r_unauth.read()
+                assert r_unauth.status == 401
+                assert 'no-store' in (r_unauth.getheader('Cache-Control') or '').lower()
+
+            # Authenticated JSON endpoints must carry Cache-Control: no-store.
+            conn.request('GET', '/api/notifications', headers={'X-Care-Token': tok})
+            r_list = conn.getresponse()
+            items = _json.loads(r_list.read().decode('utf-8'))['notifications']
+            assert r_list.status == 200
+            assert 'no-store' in (r_list.getheader('Cache-Control') or '').lower()
+            aurl = items[0]['audio_url']
+
+            conn.request('GET', '/api/status', headers={'X-Care-Token': tok})
+            r_st = conn.getresponse()
+            r_st.read()
+            assert r_st.status == 200
+            assert 'no-store' in (r_st.getheader('Cache-Control') or '').lower()
+
+            # Media 200 and 206 Partial Content must BOTH preserve Range and set Cache-Control: no-store.
+            conn.request('GET', f'{aurl}?token={tok}')
+            r_full = conn.getresponse()
+            b_full = r_full.read()
+            assert r_full.status == 200
+            assert r_full.getheader('Accept-Ranges') == 'bytes'
+            assert 'no-store' in (r_full.getheader('Cache-Control') or '').lower()
+            assert b_full == raw_wav
+
+            conn.request('GET', f'{aurl}?token={tok}', headers={'Range': 'bytes=100-199'})
+            r_part = conn.getresponse()
+            b_part = r_part.read()
+            assert r_part.status == 206
+            assert r_part.getheader('Accept-Ranges') == 'bytes'
+            assert r_part.getheader('Content-Range') == f'bytes 100-199/{len(raw_wav)}'
+            assert 'no-store' in (r_part.getheader('Cache-Control') or '').lower()
+            assert b_part == raw_wav[100:200]
+        finally:
+            conn.close()
+
+    # Path 1: default local server (Flask when installed, else WSGI)
+    httpd, thread, _store, base_url = _start_local_staff_server(tmp_path / 'srv_default', auth_token=tok)
+    try:
+        _verify_server(base_url)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2.0)
+
+    # Path 2: explicit stdlib WSGI backend (force ImportError fallback even when Flask is installed)
+    from unittest import mock as _mock
+    with _mock.patch('corridor.staff_server.create_app', side_effect=ImportError('force stdlib wsgi')):
+        wsgi_app = create_wsgi_app(
+            tmp_path / 'srv_wsgi' / 'staff.db',
+            tmp_path / 'srv_wsgi' / 'media',
+            auth_token=tok,
+        )
+    httpd_w = create_threaded_wsgi_server(wsgi_app, host='127.0.0.1', port=0)
+    port_w = httpd_w.server_address[1]
+    th_w = _threading.Thread(target=httpd_w.serve_forever, daemon=True)
+    th_w.start()
+    try:
+        _verify_server(f'http://127.0.0.1:{port_w}')
+    finally:
+        httpd_w.shutdown()
+        httpd_w.server_close()
+        th_w.join(timeout=2.0)
+
+
+def test_v18_staff_server_new_notification_alerts_dedup_and_bounded_keys():
+    """Verify initial silence, exact tones/vibrations, silent OS notif, multi-arrival, audio coexistence, and 500-key bound without re-alerting old items."""
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _subprocess
+    from corridor.staff_server import SMARTPHONE_HTML
+
+    node_bin = _shutil.which('node')
+    if not node_bin:
+        pytest.skip('node is not installed')
+    m = _re.search(r'<script>(.*?)</script>', SMARTPHONE_HTML, _re.S)
+    assert m is not None
+
+    harness = r"""
+const vm = require('vm');
+const scriptSrc = process.argv[1];
+class NodeEl {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = []; this.parentNode = null; this.dataset = {};
+    this.attrs = {}; this.listeners = {}; this.className = '';
+    this._text = ''; this._html = '';
+    this.paused = true; this.ended = false; this.currentTime = 0; this.readyState = 1;
+    this.interruptedCount = 0;
+    this.classList = {
+      add: (c) => { if (!this.className.split(' ').includes(c)) this.className = (this.className + ' ' + c).trim(); },
+      toggle: (c, on) => { const s = new Set(this.className.split(' ').filter(Boolean)); on ? s.add(c) : s.delete(c); this.className = Array.from(s).join(' '); },
+    };
+  }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.children.indexOf(this); return i >= 0 ? (this.parentNode.children[i + 1] || null) : null; }
+  set innerHTML(v) { this._html = String(v); this.children = []; }
+  get innerHTML() { return this._html; }
+  set textContent(v) { this._text = String(v); }
+  get textContent() { return this._text; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  pause() { this.paused = true; }
+  load() {}
+  addEventListener(ev, fn, opts) { (this.listeners[ev] = this.listeners[ev] || []).push({fn, once: Boolean(opts && opts.once)}); }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.children.push(c); return c; }
+  append(...ns) { for (const n of ns) this.appendChild(n); }
+  insertBefore(c, r) {
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    const i = r ? this.children.indexOf(r) : -1;
+    if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { if (c.tagName === 'AUDIO' && !c.paused) { c.paused = true; c.interruptedCount++; } this.children.splice(i, 1); c.parentNode = null; } return c; }
+  querySelector(s) {
+    if (s === 'audio') { if (this.tagName === 'AUDIO') return this; for (const c of this.children) { const f = c.querySelector('audio'); if (f) return f; } return null; }
+    if (s === ':scope > .empty-placeholder') return this.children.find(c => c.className.includes('empty-placeholder')) || null;
+    return null;
+  }
+}
+function runScenario(opts) {
+  const els = {
+    'token-input': Object.assign(new NodeEl('input'), {value: ''}),
+    'robot-status': new NodeEl('span'),
+    'latest': new NodeEl('div'),
+    'history': new NodeEl('div'),
+    'alert-status': new NodeEl('span'),
+    'alert-enable-btn': new NodeEl('button'),
+  };
+  const tones = [];
+  const vibes = [];
+  const osNotifs = [];
+  class FakeAudioContext {
+    constructor() { this.state = 'suspended'; this.currentTime = 10.0; this.destination = {}; }
+    async resume() { this.state = 'running'; }
+    createOscillator() {
+      const rec = {type: null, frequency: {value: 0}, startAt: null, stopAt: null};
+      tones.push(rec);
+      return {
+        set type(v) { rec.type = v; },
+        get frequency() { return rec.frequency; },
+        connect() {},
+        start(t) { rec.startAt = t; },
+        stop(t) { rec.stopAt = t; },
+      };
+    }
+    createGain() {
+      return {
+        gain: {setValueAtTime(){}, linearRampToValueAtTime(){}, exponentialRampToValueAtTime(){}},
+        connect() {},
+      };
+    }
+  }
+  const items = opts.initialItems.slice();
+  const ctx = {
+    console, Map, Set, Array, Object, String, Number, Boolean, JSON, Promise, encodeURIComponent,
+    localStorage: {_d: {care_token: 'tok'}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}},
+    sessionStorage: {_d: {}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}},
+    document: {getElementById(id){return els[id]||null;}, createElement(t){return new NodeEl(t);}, addEventListener(){}},
+    alert() {}, setInterval() { return 1; },
+    async fetch(url) {
+      if (url === '/api/map') return {ok: true, status: 200, async json(){ return {available: false}; }};
+      if (url === '/api/status') return {ok: true, status: 200, async json(){ return {phase: 'held', connection_state: 'connected', stale: false, display_status: '停止中'}; }};
+      if (url === '/api/notifications') return {ok: true, status: 200, async json(){ return {notifications: JSON.parse(JSON.stringify(items))}; }};
+      throw new Error(url);
+    }
+  };
+  if (!opts.brokenApis) {
+    ctx.AudioContext = FakeAudioContext;
+    ctx.Notification = {permission: 'granted', async requestPermission(){ return 'granted'; }};
+    ctx.navigator = {
+      vibrate(p) { vibes.push(p); return true; },
+      serviceWorker: { async register() { return { async showNotification(title, o) { osNotifs.push({title, o}); } }; } }
+    };
+  } else {
+    ctx.AudioContext = function() { throw new Error('no audio'); };
+    ctx.Notification = {permission: 'granted'};
+    ctx.navigator = {
+      vibrate() { throw new Error('no vibrate'); },
+      serviceWorker: { async register() { return { async showNotification() { throw new Error('no notif'); } }; } }
+    };
+  }
+  vm.createContext(ctx);
+  vm.runInContext(scriptSrc, ctx);
+  return {ctx, els, items, tones, vibes, osNotifs};
+}
+(async () => {
+  const mk = (id, ntype) => ({
+    id, encounter_id: 'enc-' + id, notification_type: ntype, fall_suspect: ntype === 'fall_suspect',
+    detected_at_iso: '2026-12-25T09:00:00Z', person_count: 1, position: {x: 1, y: 2},
+    staff_image_url: null, image_status: 'not_applicable', audio_url: '/api/media/a.wav', audio_status: 'ok', map_pixel: null,
+  });
+
+  // 1. Initial load with existing items must stay silent.
+  const s = runScenario({initialItems: [mk(2, 'fall_suspect'), mk(1, 'normal')]});
+  await s.ctx.enableAlertsFromUserGesture();
+  await new Promise(r => setTimeout(r, 10));
+  if (s.tones.length || s.vibes.length || s.osNotifs.length) throw new Error('initial load alerted');
+
+  // 2. Playing recorded audio + new normal notification -> audio continues, 2-note chime + 2-pulse vibe + silent OS notif.
+  const a1 = s.els['latest'].children[0].querySelector('audio');
+  a1.paused = false; a1.ended = false;
+  s.items.unshift(mk(3, 'normal'));
+  await s.ctx.pollAll();
+  await new Promise(r => setTimeout(r, 10));
+  if (a1.paused || a1.interruptedCount) throw new Error('recorded audio interrupted');
+  if (s.tones.length !== 2 || s.tones[0].frequency.value !== 880 || s.tones[1].frequency.value !== 1175) throw new Error('normal tones mismatch');
+  if (JSON.stringify(s.vibes) !== JSON.stringify([[400, 200, 400]])) throw new Error('normal vibe mismatch');
+  if (s.osNotifs.length !== 1 || s.osNotifs[0].o.silent !== true) throw new Error('normal os notif mismatch');
+
+  // 3. New fall notification -> 6-note candidate C + 3-pulse vibe + silent OS notif.
+  s.tones.length = 0; s.vibes.length = 0; s.osNotifs.length = 0;
+  s.items.unshift(mk(4, 'fall_suspect'));
+  await s.ctx.pollAll();
+  await new Promise(r => setTimeout(r, 10));
+  if (JSON.stringify(s.tones.map(t => t.frequency.value)) !== JSON.stringify([1047, 1319, 1568, 1047, 1319, 1568])) throw new Error('fall tones mismatch');
+  if (JSON.stringify(s.vibes) !== JSON.stringify([[400, 200, 400, 200, 400]])) throw new Error('fall vibe mismatch');
+  if (s.osNotifs.length !== 1 || s.osNotifs[0].o.silent !== true || !s.osNotifs[0].title.includes('転倒')) throw new Error('fall os notif mismatch');
+
+  // 4. Multiple notifications in same poll -> both OS notifs fire, fall sound/vibe prioritized once.
+  s.tones.length = 0; s.vibes.length = 0; s.osNotifs.length = 0;
+  s.items.unshift(mk(5, 'normal'));
+  s.items.unshift(mk(6, 'fall_suspect'));
+  await s.ctx.pollAll();
+  await new Promise(r => setTimeout(r, 10));
+  if (s.osNotifs.length !== 2) throw new Error('multi-arrival OS notif dropped');
+  if (s.tones.length !== 6 || JSON.stringify(s.vibes) !== JSON.stringify([[400, 200, 400, 200, 400]])) throw new Error('multi-arrival priority mismatch');
+
+  // 5. Bounded seenAlertKeys (<= 500) AND old IDs (e.g., id=1) must NEVER re-alert after > 550 items pass.
+  for (let id = 7; id <= 560; id++) {
+    s.ctx.rememberAlertKey(mk(id, 'normal'));
+  }
+  const keyCount = vm.runInContext('seenAlertKeys.size', s.ctx);
+  if (keyCount > 500) throw new Error('seenAlertKeys exceeded 500: ' + keyCount);
+  s.tones.length = 0; s.vibes.length = 0; s.osNotifs.length = 0;
+  s.ctx.handleNewNotificationAlerts([mk(560, 'normal'), mk(1, 'normal'), mk(2, 'fall_suspect')]);
+  if (s.tones.length || s.vibes.length || s.osNotifs.length) throw new Error('old item re-alerted after eviction');
+
+  // 6. Reload silence & unsupported API fallback.
+  const reloaded = runScenario({initialItems: s.items.slice()});
+  await new Promise(r => setTimeout(r, 10));
+  if (reloaded.tones.length || reloaded.vibes.length || reloaded.osNotifs.length) throw new Error('reload alerted');
+
+  const broken = runScenario({initialItems: [mk(1, 'normal')], brokenApis: true});
+  await new Promise(r => setTimeout(r, 10));
+  broken.items.unshift(mk(2, 'fall_suspect'));
+  await broken.ctx.pollAll();
+  if (!broken.els['latest'].children[0].className.includes('fall')) throw new Error('UI broken on failing APIs');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    res = _subprocess.run([node_bin, '-e', harness, m.group(1)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_v18_staff_server_logout_token_change_401_and_inflight_race():
+    """Verify v18.1 Cookie session login/logout (zero storage persistence, no ?token= in media URLs), inflight discard, duplicate pollAll block, and 401/expiry sensitive DOM/audio clearing."""
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _subprocess
+    from corridor.staff_server import SMARTPHONE_HTML
+
+    node_bin = _shutil.which('node')
+    if not node_bin:
+        pytest.skip('node is not installed')
+    m = _re.search(r'<script>(.*?)</script>', SMARTPHONE_HTML, _re.S)
+    assert m is not None
+    assert '?token=' not in SMARTPHONE_HTML
+
+    harness = r"""
+const vm = require('vm');
+const scriptSrc = process.argv[1];
+class NodeEl {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = []; this.parentNode = null; this.dataset = {};
+    this.attrs = {}; this.listeners = {}; this.className = '';
+    this._text = ''; this._html = '';
+    this.paused = true; this.ended = false; this.currentTime = 0; this.readyState = 1;
+    this.classList = {
+      add: (c) => { if (!this.className.split(' ').includes(c)) this.className = (this.className + ' ' + c).trim(); },
+      toggle: (c, on) => { const s = new Set(this.className.split(' ').filter(Boolean)); on ? s.add(c) : s.delete(c); this.className = Array.from(s).join(' '); },
+    };
+  }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.children.indexOf(this); return i >= 0 ? (this.parentNode.children[i + 1] || null) : null; }
+  set innerHTML(v) { this._html = String(v); this.children = []; }
+  get innerHTML() { return this._html; }
+  set textContent(v) { this._text = String(v); }
+  get textContent() { return this._text; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  pause() { this.paused = true; }
+  load() {}
+  addEventListener(ev, fn, opts) { (this.listeners[ev] = this.listeners[ev] || []).push({fn, once: Boolean(opts && opts.once)}); }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.children.push(c); return c; }
+  append(...ns) { for (const n of ns) this.appendChild(n); }
+  insertBefore(c, r) {
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    const i = r ? this.children.indexOf(r) : -1;
+    if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; } return c; }
+  querySelector(s) {
+    if (s === 'audio') { if (this.tagName === 'AUDIO') return this; for (const c of this.children) { const f = c.querySelector('audio'); if (f) return f; } return null; }
+    if (s === ':scope > .empty-placeholder') return this.children.find(c => c.className.includes('empty-placeholder')) || null;
+    return null;
+  }
+}
+const els = {
+  'token-input': Object.assign(new NodeEl('input'), {value: ''}),
+  'robot-status': new NodeEl('span'),
+  'latest': new NodeEl('div'),
+  'history': new NodeEl('div'),
+  'alert-status': new NodeEl('span'),
+  'alert-enable-btn': new NodeEl('button'),
+};
+const ls = {_d: {care_token: 'legacy-tok'}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}};
+const ss = {_d: {care_token: 'legacy-tok'}, getItem(k){return this._d[k]||'';}, setItem(k,v){this._d[k]=v;}, removeItem(k){delete this._d[k];}};
+let validToken = 'tok-A';
+let cookieAuthed = true;
+let fetchCalls = 0;
+let logoutCalls = 0;
+let holdGate = null;
+const vibes = [];
+const itemA = {id: 10, encounter_id: 'enc-A', notification_type: 'normal', fall_suspect: false, detected_at_iso: '2026-12-25T10:00:00Z', person_count: 1, position: {x: 1, y: 2}, staff_image_url: '/api/media/p.png', image_status: 'ok', audio_url: '/api/media/a.wav', audio_status: 'ok', map_pixel: {px: 10, py: 20, in_bounds: true}};
+const itemB = {id: 11, encounter_id: 'enc-B', notification_type: 'fall_suspect', fall_suspect: true, detected_at_iso: '2026-12-25T10:01:00Z', person_count: 1, position: {x: 3, y: 4}, staff_image_url: null, image_status: 'not_applicable', audio_url: null, audio_status: 'not_applicable', map_pixel: null};
+let currentItems = [itemA];
+
+const ctx = {
+  console, Map, Set, Array, Object, String, Number, Boolean, JSON, Promise, encodeURIComponent,
+  localStorage: ls, sessionStorage: ss,
+  document: {getElementById(id){return els[id]||null;}, createElement(t){return new NodeEl(t);}, addEventListener(){}},
+  navigator: {vibrate(p){ vibes.push(p); return true; }},
+  alert() {}, setInterval() { return 1; },
+  async fetch(url, opts) {
+    if (url === '/api/session') {
+      if (!opts || !opts.headers || opts.headers['X-Care-CSRF'] !== '1') return {ok: false, status: 403, async json(){ return {error: 'csrf'}; }};
+      const body = JSON.parse(opts.body || '{}');
+      if (body.token === validToken) { cookieAuthed = true; return {ok: true, status: 200, async json(){ return {authenticated: true}; }}; }
+      return {ok: false, status: 401, async json(){ return {authenticated: false, error: 'unauthorized'}; }};
+    }
+    if (url === '/api/logout') {
+      if (!opts || !opts.headers || opts.headers['X-Care-CSRF'] !== '1') return {ok: false, status: 403, async json(){ return {error: 'csrf'}; }};
+      logoutCalls += 1;
+      cookieAuthed = false;
+      return {ok: true, status: 200, async json(){ return {authenticated: false}; }};
+    }
+    if (url === '/api/notifications') fetchCalls += 1;
+    if (holdGate && url === '/api/notifications') {
+      const g = holdGate;
+      holdGate = null;
+      await g.promise;
+    }
+    if (!cookieAuthed) return {ok: false, status: 401, async json(){ return {error: 'unauthorized'}; }};
+    if (url === '/api/map') return {ok: true, status: 200, async json(){ return {available: true, width: 100, height: 100}; }};
+    if (url === '/api/status') return {ok: true, status: 200, async json(){ return {phase: 'patrolling', connection_state: 'connected', stale: false, display_status: '巡回中'}; }};
+    if (url === '/api/notifications') return {ok: true, status: 200, async json(){ return {notifications: JSON.parse(JSON.stringify(currentItems))}; }};
+    throw new Error(url);
+  }
+};
+vm.createContext(ctx);
+vm.runInContext(scriptSrc, ctx);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  // Legacy localStorage/sessionStorage tokens MUST be purged on startup and never written back.
+  if (ls._d.care_token || ss._d.care_token) throw new Error('legacy tokens not purged on init');
+  const cardA = els['latest'].children[0];
+  const audioA = cardA.querySelector('audio');
+  if (!audioA || audioA.getAttribute('src') !== '/api/media/a.wav') throw new Error('unexpected audio src: ' + (audioA && audioA.getAttribute('src')));
+  if (cardA.children[2].innerHTML.includes('?token=') || cardA.children[4].innerHTML.includes('?token=')) throw new Error('?token= leaked into media/map src');
+  audioA.paused = false;
+
+  // 1. Overlapping pollAll() in same generation must not issue duplicate fetch.
+  let rel1;
+  holdGate = {promise: new Promise(r => { rel1 = r; })};
+  const beforeCalls = fetchCalls;
+  const p1 = ctx.pollAll();
+  const p2 = ctx.pollAll();
+  rel1();
+  await Promise.all([p1, p2]);
+  if (fetchCalls !== beforeCalls + 1) throw new Error('duplicate pollAll not blocked: ' + (fetchCalls - beforeCalls));
+
+  // 2. Logout while a poll is in-flight: server /api/logout called, DOM/audio cleared, delayed response discarded.
+  let rel2;
+  holdGate = {promise: new Promise(r => { rel2 = r; })};
+  currentItems = [itemB, itemA];
+  const pInflight = ctx.pollAll();
+  await new Promise(r => setTimeout(r, 5));
+  const pOut = ctx.logout();
+  if (!audioA.paused || audioA.getAttribute('src') !== null) throw new Error('audio not stopped/cleared on logout');
+  if (els['latest'].children.some(c => c.dataset && c.dataset.cardKey)) throw new Error('cards not cleared on logout');
+  if (els['robot-status'].textContent !== '状態: 未確認') throw new Error('status not reset on logout');
+  await pOut;
+  if (logoutCalls !== 1) throw new Error('/api/logout not called');
+  rel2();
+  await pInflight;
+  if (els['latest'].children.some(c => c.dataset && c.dataset.cardKey)) throw new Error('inflight response re-rendered after logout');
+  if (vibes.length !== 0) throw new Error('inflight response alerted after logout');
+
+  // 3. Invalid login shows explicit auth error and never stores token.
+  els['token-input'].value = 'wrong-tok';
+  await ctx.saveToken();
+  if (!els['robot-status'].textContent.includes('認証エラー')) throw new Error('401 error not shown: ' + els['robot-status'].textContent);
+  if (vm.runInContext('alertBaselineReady', ctx) !== false) throw new Error('baseline set on 401');
+  if (ls._d.care_token || ss._d.care_token) throw new Error('token persisted to storage');
+
+  // 4. Valid login sets Cookie session (no storage write), clears input, loads baseline silently, alerts on subsequent arrival.
+  validToken = 'tok-B';
+  els['token-input'].value = 'tok-B';
+  await ctx.saveToken();
+  if (els['token-input'].value !== '') throw new Error('token input not cleared after login');
+  if (ls._d.care_token || ss._d.care_token) throw new Error('token persisted after login');
+  if (vibes.length !== 0) throw new Error('login initial load alerted');
+  if (!els['latest'].children[0].className.includes('fall')) throw new Error('login did not load latest');
+
+  const itemC = {id: 12, encounter_id: 'enc-C', notification_type: 'normal', fall_suspect: false, detected_at_iso: '2026-12-25T10:02:00Z', person_count: 1, position: {x: 5, y: 6}, staff_image_url: null, image_status: 'not_applicable', audio_url: '/api/media/c.wav', audio_status: 'ok', map_pixel: null};
+  currentItems = [itemC, itemB, itemA];
+  await ctx.pollAll();
+  if (JSON.stringify(vibes) !== JSON.stringify([[400, 200, 400]])) throw new Error('post-login new item did not alert');
+
+  // 5. Cookie expiry (401 during poll) MUST immediately stop audio & clear sensitive cards/status.
+  const audioC = els['latest'].children[0].querySelector('audio');
+  audioC.paused = false;
+  cookieAuthed = false;
+  await ctx.pollAll();
+  if (!audioC.paused || audioC.getAttribute('src') !== null) throw new Error('audio not stopped/cleared on 401 expiry');
+  if (els['latest'].children.some(c => c.dataset && c.dataset.cardKey)) throw new Error('cards not cleared on 401 expiry');
+  if (!els['robot-status'].textContent.includes('認証エラー')) throw new Error('401 expiry message not shown');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    res = _subprocess.run([node_bin, '-e', harness, m.group(1)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_v18_1_external_mode_startup_validation_and_robot_token_resolution(tmp_path, monkeypatch):
+    """External mode MUST fail fast on missing/short/identical tokens; notify.py resolves CARE_ROBOT_TOKEN > CARE_NOTIFY_TOKEN."""
+    from corridor.notify import HttpResumePoller, HttpStaffNotifier, HttpStatusPublisher
+    from corridor.staff_server import StaffNotificationStore
+
+    staff_ok = 'S' * 40
+    robot_ok = 'R' * 40
+
+    # Missing robot token in external mode -> fail fast (no silent fallback)
+    monkeypatch.delenv('CARE_ROBOT_TOKEN', raising=False)
+    monkeypatch.delenv('CARE_NOTIFY_TOKEN', raising=False)
+    with pytest.raises(ValueError, match='CARE_ROBOT_TOKEN'):
+        StaffNotificationStore(tmp_path / 'a.db', tmp_path / 'a_m', auth_token=staff_ok, external_mode=True)
+
+    # Short staff or robot token -> fail fast
+    with pytest.raises(ValueError, match='CARE_NOTIFY_TOKEN'):
+        StaffNotificationStore(tmp_path / 'b.db', tmp_path / 'b_m', auth_token='short', robot_auth_token=robot_ok, external_mode=True)
+    with pytest.raises(ValueError, match='CARE_ROBOT_TOKEN'):
+        StaffNotificationStore(tmp_path / 'c.db', tmp_path / 'c_m', auth_token=staff_ok, robot_auth_token='short', external_mode=True)
+
+    # Identical staff & robot tokens -> fail fast
+    with pytest.raises(ValueError, match='distinct'):
+        StaffNotificationStore(tmp_path / 'd.db', tmp_path / 'd_m', auth_token=staff_ok, robot_auth_token=staff_ok, external_mode=True)
+
+    # Valid distinct >=32-char tokens succeed
+    st = StaffNotificationStore(tmp_path / 'e.db', tmp_path / 'e_m', auth_token=staff_ok, robot_auth_token=robot_ok, external_mode=True)
+    assert st.check_auth(staff_ok) and not st.check_auth(robot_ok)
+    assert st.check_robot_auth(robot_ok) and not st.check_robot_auth(staff_ok)
+
+    # Local mode (external_mode=False) keeps fallback when robot token is omitted
+    st_local = StaffNotificationStore(tmp_path / 'f.db', tmp_path / 'f_m', auth_token='local-tok', external_mode=False)
+    assert st_local.check_auth('local-tok') and st_local.check_robot_auth('local-tok')
+
+    # notify.py resolves CARE_ROBOT_TOKEN before CARE_NOTIFY_TOKEN when auth_token is None or ""
+    monkeypatch.setenv('CARE_NOTIFY_TOKEN', staff_ok)
+    monkeypatch.setenv('CARE_ROBOT_TOKEN', robot_ok)
+    n1 = HttpStaffNotifier('http://127.0.0.1:8080/api/notifications', auth_token=None)
+    n2 = HttpStaffNotifier('http://127.0.0.1:8080/api/notifications', auth_token='')
+    rp = HttpResumePoller('http://127.0.0.1:8080', auth_token=None)
+    sp = HttpStatusPublisher('http://127.0.0.1:8080', auth_token='')
+    assert n1._auth_headers()['X-Care-Token'] == robot_ok
+    assert n2._auth_headers()['X-Care-Token'] == robot_ok
+    assert rp._headers()['X-Care-Token'] == robot_ok
+    assert sp._headers()['X-Care-Token'] == robot_ok
+
+    # Falls back to CARE_NOTIFY_TOKEN when CARE_ROBOT_TOKEN is unset
+    monkeypatch.delenv('CARE_ROBOT_TOKEN', raising=False)
+    assert n1._auth_headers()['X-Care-Token'] == staff_ok
+    assert rp._headers()['X-Care-Token'] == staff_ok
+    assert sp._headers()['X-Care-Token'] == staff_ok
+
+
+def test_v18_1_token_separation_cookie_session_csrf_and_restart_revocation(tmp_path):
+    """Verify robot/staff separation, HttpOnly Secure Cookie (7d TTL), Range 206 via Cookie, CSRF, logout revocation, and restart/token-change invalidation on both Flask and stdlib WSGI."""
+    import http.client as _hc
+    import io as _io
+    import json as _json
+    import threading as _threading
+    import time as _time
+    import unittest.mock as _mock
+    import wave as _wave
+    from corridor.notify import HttpStaffNotifier, build_staff_notification
+    from corridor.staff_server import (
+        DEFAULT_SESSION_TTL_S,
+        SESSION_COOKIE_NAME,
+        StaffNotificationStore,
+        create_threaded_wsgi_server,
+        create_wsgi_app,
+    )
+
+    staff_tok = 'staff-secret-token-' + 'a' * 24
+    robot_tok = 'robot-secret-token-' + 'b' * 24
+    wav = tmp_path / 'auth_range.wav'
+    buf = _io.BytesIO()
+    with _wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b'' * 2000)
+    raw_wav = buf.getvalue()
+    wav.write_bytes(raw_wav)
+
+    def _run_suite(app_factory, label):
+        db = tmp_path / f'{label}.db'
+        mdir = tmp_path / f'{label}_media'
+        app = app_factory(db, mdir, staff_tok, robot_tok)
+        httpd = create_threaded_wsgi_server(app, host='127.0.0.1', port=0)
+        port = httpd.server_address[1]
+        th = _threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _req(method, path, headers=None, body=None):
+                conn = _hc.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    r = conn.getresponse()
+                    return r.status, dict(r.getheaders()), r.read()
+                finally:
+                    conn.close()
+
+            # 1. Robot posts notification & status using CARE_ROBOT_TOKEN.
+            notifier = HttpStaffNotifier(f'http://127.0.0.1:{port}/api/notifications', auth_token=robot_tok)
+            payload, _ = build_staff_notification(
+                encounter_id='enc-v181-1', notification_type='normal',
+                staff_image_path=None, raw_image_path=None, audio_status='ok', audio_path=str(wav),
+            )
+            sent = notifier.send(payload, attachments={'audio_path': str(wav)})
+            assert sent['accepted'] is True, label
+
+            # Staff token MUST NOT post notifications or status or read pending resumes.
+            bad_notifier = HttpStaffNotifier(f'http://127.0.0.1:{port}/api/notifications', auth_token=staff_tok)
+            assert bad_notifier.send(payload)['accepted'] is False
+            st, _, _ = _req('POST', '/api/status', {'X-Care-Token': staff_tok, 'Content-Type': 'application/json'}, b'{"phase":"patrolling"}')
+            assert st == 401
+            st, _, _ = _req('POST', '/api/status', {'X-Care-Token': robot_tok, 'Content-Type': 'application/json'}, b'{"phase":"patrolling"}')
+            assert st == 200
+
+            # Robot token MUST NOT access staff endpoints or create staff session.
+            st, _, _ = _req('GET', '/api/notifications', {'X-Care-Token': robot_tok})
+            assert st == 401
+            st, _, _ = _req('POST', '/api/session', {
+                'Content-Type': 'application/json', 'X-Care-CSRF': '1',
+            }, _json.dumps({'token': robot_tok}).encode('utf-8'))
+            assert st == 401
+
+            # 2. CSRF checks on /api/session.
+            st, _, _ = _req('POST', '/api/session', {'Content-Type': 'application/json'}, _json.dumps({'token': staff_tok}).encode('utf-8'))
+            assert st == 403
+            st, _, _ = _req('POST', '/api/session', {
+                'Content-Type': 'application/json', 'X-Care-CSRF': '1', 'Sec-Fetch-Site': 'cross-site',
+            }, _json.dumps({'token': staff_tok}).encode('utf-8'))
+            assert st == 403
+            st, _, _ = _req('POST', '/api/session', {
+                'Content-Type': 'application/json', 'X-Care-CSRF': '1', 'Origin': 'https://evil.example',
+            }, _json.dumps({'token': staff_tok}).encode('utf-8'))
+            assert st == 403
+
+            # 3. Valid staff login issues HttpOnly + SameSite=Strict + Secure + 7-day Max-Age Cookie.
+            st, hdrs, body = _req('POST', '/api/session', {
+                'Content-Type': 'application/json', 'X-Care-CSRF': '1', 'Origin': f'http://127.0.0.1:{port}',
+            }, _json.dumps({'token': staff_tok}).encode('utf-8'))
+            assert st == 200, (label, body)
+            hdrs_l = {k.lower(): v for k, v in hdrs.items()}
+            assert 'no-store' in hdrs_l.get('cache-control', '').lower()
+            sc = hdrs_l.get('set-cookie', '')
+            assert f'{SESSION_COOKIE_NAME}=' in sc
+            assert 'HttpOnly' in sc and 'SameSite=Strict' in sc and 'Secure' in sc and 'Path=/' in sc
+            assert f'Max-Age={DEFAULT_SESSION_TTL_S}' in sc
+            cookie_pair = sc.split(';', 1)[0]
+
+            # 4. Staff Cookie accesses notifications & media (incl. 206 Range) without ?token=.
+            st, _, body = _req('GET', '/api/notifications', {'Cookie': cookie_pair})
+            assert st == 200
+            aurl = _json.loads(body.decode('utf-8'))['notifications'][0]['audio_url']
+            st, hdrs, part = _req('GET', aurl, {'Cookie': cookie_pair, 'Range': 'bytes=10-59'})
+            assert st == 206 and part == raw_wav[10:60]
+            assert 'no-store' in {k.lower(): v for k, v in hdrs.items()}.get('cache-control', '').lower()
+
+            # ?token= query auth AND direct staff token headers MUST be rejected in external_mode (Cookie-only contract).
+            st, _, _ = _req('GET', f'{aurl}?token={staff_tok}')
+            assert st == 401
+            st, _, _ = _req('GET', f'/api/notifications?token={staff_tok}')
+            assert st == 401
+            for hdr_name, hdr_val in [('X-Care-Token', staff_tok), ('Authorization', f'Bearer {staff_tok}')]:
+                st, _, _ = _req('GET', '/api/notifications', {hdr_name: hdr_val})
+                assert st == 401
+                st, _, _ = _req('GET', '/api/status', {hdr_name: hdr_val})
+                assert st == 401
+                st, _, _ = _req('GET', aurl, {hdr_name: hdr_val})
+                assert st == 401
+                st, _, _ = _req('GET', '/api/map', {hdr_name: hdr_val})
+                assert st == 401
+                st, _, _ = _req(
+                    'POST', '/api/resume',
+                    {hdr_name: hdr_val, 'Content-Type': 'application/json', 'X-Care-CSRF': '1'},
+                    _json.dumps({'encounter_id': 'enc-v181-1', 'operator': 'staff'}).encode('utf-8'),
+                )
+                assert st == 401
+
+            # Staff Cookie MUST NOT access robot-only endpoints.
+            st, _, _ = _req('GET', '/api/resume/pending', {'Cookie': cookie_pair})
+            assert st == 401
+            st, _, _ = _req('POST', '/api/status', {'Cookie': cookie_pair, 'Content-Type': 'application/json'}, b'{"phase":"x"}')
+            assert st == 401
+
+            # 5. POST /api/resume via Cookie requires CSRF header, succeeds with it; robot fetches & acks with CARE_ROBOT_TOKEN.
+            res_body = _json.dumps({'encounter_id': 'enc-v181-1', 'operator': 'staff'}).encode('utf-8')
+            st, _, _ = _req('POST', '/api/resume', {'Cookie': cookie_pair, 'Content-Type': 'application/json'}, res_body)
+            assert st == 403
+            st, _, body = _req('POST', '/api/resume', {'Cookie': cookie_pair, 'Content-Type': 'application/json', 'X-Care-CSRF': '1'}, res_body)
+            assert st == 201
+            req_id = _json.loads(body.decode('utf-8'))['id']
+
+            # Staff Cookie MUST NOT ack resume; robot token CAN.
+            st, _, _ = _req('POST', f'/api/resume/{req_id}/ack', {'Cookie': cookie_pair, 'Content-Type': 'application/json'}, b'{}')
+            assert st == 401
+            st, _, body = _req('GET', '/api/resume/pending', {'X-Care-Token': robot_tok})
+            assert st == 200 and len(_json.loads(body.decode('utf-8'))['requests']) == 1
+            st, _, _ = _req('POST', f'/api/resume/{req_id}/ack', {'X-Care-Token': robot_tok, 'Content-Type': 'application/json'}, b'{"status":"consumed"}')
+            assert st == 200
+
+            # 6. Logout requires CSRF, clears Cookie, and revokes sid immediately.
+            st, _, _ = _req('POST', '/api/logout', {'Cookie': cookie_pair, 'Content-Type': 'application/json'}, b'{}')
+            assert st == 403
+            st, hdrs, _ = _req('POST', '/api/logout', {'Cookie': cookie_pair, 'Content-Type': 'application/json', 'X-Care-CSRF': '1'}, b'{}')
+            assert st == 200
+            assert 'Max-Age=0' in {k.lower(): v for k, v in hdrs.items()}.get('set-cookie', '')
+            st, _, _ = _req('GET', '/api/notifications', {'Cookie': cookie_pair})
+            assert st == 401
+
+            # 7. Fresh login before restart; restart (new store/app) MUST invalidate old Cookie even with same token.
+            st, hdrs, _ = _req('POST', '/api/session', {
+                'Content-Type': 'application/json', 'X-Care-CSRF': '1',
+            }, _json.dumps({'token': staff_tok}).encode('utf-8'))
+            assert st == 200
+            live_cookie_pair = {k.lower(): v for k, v in hdrs.items()}['set-cookie'].split(';', 1)[0]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            th.join(timeout=2.0)
+
+        # Simulated server restart on same DB & same tokens -> old Cookie rejected!
+        app2 = app_factory(db, mdir, staff_tok, robot_tok)
+        httpd2 = create_threaded_wsgi_server(app2, host='127.0.0.1', port=0)
+        port2 = httpd2.server_address[1]
+        th2 = _threading.Thread(target=httpd2.serve_forever, daemon=True)
+        th2.start()
+        try:
+            conn = _hc.HTTPConnection('127.0.0.1', port2, timeout=5)
+            try:
+                conn.request('GET', '/api/notifications', headers={'Cookie': live_cookie_pair})
+                assert conn.getresponse().status == 401
+            finally:
+                conn.close()
+        finally:
+            httpd2.shutdown()
+            httpd2.server_close()
+            th2.join(timeout=2.0)
+
+    # Test stdlib WSGI explicitly
+    def _wsgi_factory(db, mdir, s_tok, r_tok):
+        with _mock.patch('corridor.staff_server.create_app', side_effect=ImportError('force stdlib wsgi')):
+            return create_wsgi_app(db, mdir, auth_token=s_tok, robot_auth_token=r_tok, external_mode=True)
+
+    _run_suite(_wsgi_factory, 'wsgi')
+
+    # Test Flask when installed
+    try:
+        import flask  # noqa: F401
+        has_flask = True
+    except ImportError:
+        has_flask = False
+    if has_flask:
+        def _flask_factory(db, mdir, s_tok, r_tok):
+            return create_wsgi_app(db, mdir, auth_token=s_tok, robot_auth_token=r_tok, external_mode=True)
+        _run_suite(_flask_factory, 'flask')
+
+    # Direct TTL expiry check on StaffNotificationStore
+    st_exp = StaffNotificationStore(tmp_path / 'exp.db', tmp_path / 'exp_m', auth_token=staff_tok, robot_auth_token=robot_tok, external_mode=True, session_ttl_s=120)
+    t0 = _time.time()
+    cval, max_age = st_exp.create_session_cookie(now_s=t0)
+    assert max_age == 120
+    assert st_exp.verify_session_cookie(cval, now_s=t0 + 60) is True
+    assert st_exp.verify_session_cookie(cval, now_s=t0 + 121) is False
+
+
+def _make_mock_tailscale_env(ts_dir, *, existing_funnel=None, fail_funnel_on=False, bad_prefs=False):
+    """Create executable mock tailscaled and tailscale scripts in ts_dir/bin for offline simulation."""
+    import json as _json
+    import sys as _sys
+    bin_dir = ts_dir / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = ts_dir / 'state'
+    state_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = ts_dir / 'run'
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = ts_dir / 'mock_state.json'
+    running_file = ts_dir / 'running.flag'
+    running_file.unlink(missing_ok=True)
+    meta_file.write_text(_json.dumps({
+        'funnel': existing_funnel if existing_funnel is not None else {},
+        'fail_funnel_on': bool(fail_funnel_on),
+        'bad_prefs': bool(bad_prefs),
+        'calls': [],
+    }), encoding='utf-8')
+
+    tailscaled_sh = bin_dir / 'tailscaled'
+    tailscaled_sh.write_text(f"""#!{_sys.executable}
+import pathlib, signal, sys, time
+run_p = pathlib.Path({str(running_file)!r})
+sock_p = None
+for a in sys.argv[1:]:
+    if a.startswith('--socket='):
+        sock_p = pathlib.Path(a.split('=', 1)[1])
+if sock_p:
+    sock_p.parent.mkdir(parents=True, exist_ok=True)
+    sock_p.write_text('mock-sock')
+run_p.write_text('1')
+stop = False
+def _h(*_):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _h)
+signal.signal(signal.SIGINT, _h)
+while not stop:
+    time.sleep(0.05)
+run_p.unlink(missing_ok=True)
+""", encoding='utf-8')
+    tailscaled_sh.chmod(0o755)
+
+    tailscale_sh = bin_dir / 'tailscale'
+    tailscale_sh.write_text(f"""#!{_sys.executable}
+import json, pathlib, sys
+meta_p = pathlib.Path({str(meta_file)!r})
+run_p = pathlib.Path({str(running_file)!r})
+def _save(obj):
+    tmp = meta_p.with_suffix('.cli.tmp')
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(meta_p)
+d = json.loads(meta_p.read_text())
+args = [a for a in sys.argv[1:] if not a.startswith('--socket=')]
+d['calls'].append(args)
+_save(d)
+if args[:2] == ['status', '--json']:
+    if not run_p.exists():
+        print('not running', file=sys.stderr)
+        raise SystemExit(1)
+    print(json.dumps({{'BackendState': 'Running'}}))
+    raise SystemExit(0)
+if args[:2] == ['debug', 'prefs']:
+    if d.get('bad_prefs'):
+        print(json.dumps({{'CorpDNS': True, 'RouteAll': False}}))
+    else:
+        print(json.dumps({{'CorpDNS': False, 'RouteAll': False}}))
+    raise SystemExit(0)
+if args[:3] == ['funnel', 'status', '--json']:
+    print(json.dumps(d.get('funnel', {{}})))
+    raise SystemExit(0)
+if args[:2] == ['funnel', '--bg']:
+    if d.get('fail_funnel_on'):
+        print('mock funnel enable failed', file=sys.stderr)
+        raise SystemExit(1)
+    target = args[-1]
+    d['funnel'] = {{
+        'AllowFunnel': {{'koko-care.tail68290e.ts.net:443': True}},
+        'Web': {{'koko-care.tail68290e.ts.net:443': {{'Handlers': {{'/': {{'Proxy': target}}}}}}}},
+    }}
+    _save(d)
+    raise SystemExit(0)
+if len(args) == 3 and args[0] == 'funnel' and args[2] == 'off':
+    d['funnel'] = {{}}
+    _save(d)
+    raise SystemExit(0)
+print('unexpected args: ' + repr(args), file=sys.stderr)
+raise SystemExit(1)
+""", encoding='utf-8')
+    tailscale_sh.chmod(0o755)
+    return meta_file
+
+
+def _free_tcp_port():
+    import socket as _socket
+    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    try:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def test_v19_staff_notify_ctl_lifecycle_port_override_env_and_data_preservation(tmp_path):
+    """Verify full run-app lifecycle with port override, isolated robot env (no staff token), real HTTP notification/status/resume, GUI lock coexistence, and persistent data preservation."""
+    import fcntl as _fcntl
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+    import sys as _sys
+    from tools import staff_notify_ctl as ctl
+
+    port = _free_tcp_port()
+    data_dir = tmp_path / 'data'
+    ts_dir = data_dir / 'tailscale'
+    meta_file = _make_mock_tailscale_env(ts_dir)
+    # Seed persistent Tailscale state to confirm it is never deleted on stop.
+    ts_state_sentinel = ts_dir / 'state/tailscaled.state'
+    ts_state_sentinel.write_text('keep-state', encoding='utf-8')
+
+    staff_tok = 'staff-v19-secret-' + 'a' * 24
+    robot_tok = 'robot-v19-secret-' + 'b' * 24
+    tok_file = tmp_path / 'notify_tokens.env'
+    tok_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    tok_file.chmod(0o600)
+
+    cfg = ctl.StackConfig(
+        host='127.0.0.1', port=port, data_dir=data_dir,
+        token_file=tok_file, tailscale_dir=ts_dir,
+        repo_root=_Path(__file__).resolve().parents[1],
+    )
+
+    # Hold a separate GUI instance.lock simultaneously to prove no lock conflict.
+    gui_lock = (tmp_path / 'gui_instance.lock').open('a')
+    _fcntl.flock(gui_lock.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    report_path = tmp_path / 'child_report.json'
+    child_script = tmp_path / 'mock_gui_app.py'
+    child_script.write_text(f"""import json, os, pathlib, sys
+sys.path.insert(0, {str(cfg.repo_root)!r})
+from corridor.notify import HttpResumePoller, HttpStaffNotifier, HttpStatusPublisher, build_staff_notification
+
+rep = {{
+    'has_staff_token': 'CARE_NOTIFY_TOKEN' in os.environ,
+    'has_robot_token': bool(os.environ.get('CARE_ROBOT_TOKEN')),
+    'external_mode': os.environ.get('CARE_EXTERNAL_MODE'),
+    'notify_url': os.environ.get('CARE_NOTIFY_URL'),
+}}
+notifier = HttpStaffNotifier(os.environ['CARE_NOTIFY_URL'], auth_token='legacy-wrong-override')
+payload, _ = build_staff_notification(
+    encounter_id='enc-v19-1', notification_type='normal',
+    staff_image_path=None, raw_image_path=None, audio_status='not_applicable', audio_path=None,
+)
+rep['notify_send'] = notifier.send(payload)
+sp = HttpStatusPublisher(os.environ['CARE_NOTIFY_URL'], auth_token='legacy-wrong-override')
+rep['status_ok'] = sp._do_http_post('patrolling', 'v19')
+rp = HttpResumePoller(os.environ['CARE_NOTIFY_URL'], auth_token='legacy-wrong-override')
+rep['resume_poll_ok'] = isinstance(rp._do_http_poll(), list)
+pathlib.Path({str(report_path)!r}).write_text(json.dumps(rep), encoding='utf-8')
+""", encoding='utf-8')
+
+    try:
+        rc = ctl.run_app_with_stack(cfg, [_sys.executable, str(child_script)], environ={'PATH': _os.environ.get('PATH', '')})
+    finally:
+        _fcntl.flock(gui_lock.fileno(), _fcntl.LOCK_UN)
+        gui_lock.close()
+
+    assert rc == 0
+    rep = _json.loads(report_path.read_text(encoding='utf-8'))
+    assert rep['has_staff_token'] is False
+    assert rep['has_robot_token'] is True
+    assert rep['external_mode'] == '1'
+    assert rep['notify_url'] == f'http://127.0.0.1:{port}/api/notifications'
+    assert rep['notify_send']['accepted'] is True
+    assert rep['status_ok'] is True
+    assert rep['resume_poll_ok'] is True
+
+    # After child exit: stack stopped cleanly, ledger removed, Funnel turned off, persistent data preserved.
+    assert ctl.status_stack(cfg)['running'] is False
+    assert not cfg.ledger_file.exists()
+    assert cfg.db_path.exists()
+    assert cfg.media_dir.is_dir()
+    assert ts_state_sentinel.read_text(encoding='utf-8') == 'keep-state'
+    meta = _json.loads(meta_file.read_text(encoding='utf-8'))
+    assert not (ts_dir / 'running.flag').exists()
+    assert meta['funnel'] == {}
+    assert any(c[:2] == ['funnel', '--bg'] and c[-1] == f'http://127.0.0.1:{port}' for c in meta['calls'])
+
+
+def test_v19_staff_notify_ctl_auth_rejection_double_start_port_conflict_and_rollback(tmp_path):
+    """Verify bad permissions/tokens reject before Funnel, port conflict aborts safely, double-start is blocked, and mid-startup/existing-Funnel failures roll back cleanly."""
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+    import socket as _socket
+    from tools import staff_notify_ctl as ctl
+
+    staff_tok = 'staff-v19-guard-' + 'a' * 24
+    robot_tok = 'robot-v19-guard-' + 'b' * 24
+
+    # 1. Bad token file permissions (0644) -> rejected before any Funnel call.
+    ts1 = tmp_path / 'd1/tailscale'
+    meta1 = _make_mock_tailscale_env(ts1)
+    bad_file = tmp_path / 'bad_perm.env'
+    bad_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    bad_file.chmod(0o644)
+    cfg1 = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd1', token_file=bad_file, tailscale_dir=ts1,
+                           repo_root=_Path(__file__).resolve().parents[1])
+    with pytest.raises(ctl.StackError, match='chmod 600'):
+        ctl.start_stack(cfg1, environ={})
+    assert _json.loads(meta1.read_text())['calls'] == []
+
+    # 2. Identical tokens -> rejected before Funnel.
+    same_file = tmp_path / 'same.env'
+    same_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok}\nCARE_ROBOT_TOKEN={staff_tok}\n', encoding='utf-8')
+    same_file.chmod(0o600)
+    cfg2 = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd1', token_file=same_file, tailscale_dir=ts1,
+                           repo_root=_Path(__file__).resolve().parents[1])
+    with pytest.raises(ctl.StackError, match='同一'):
+        ctl.start_stack(cfg2, environ={})
+    assert _json.loads(meta1.read_text())['calls'] == []
+
+    # Valid token file for remaining checks
+    ok_file = tmp_path / 'ok.env'
+    ok_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    ok_file.chmod(0o600)
+
+    # 3. Port conflict -> safe abort without touching occupant.
+    occ = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    occ.bind(('127.0.0.1', 0))
+    occ.listen(1)
+    occ_port = int(occ.getsockname()[1])
+    try:
+        cfg_occ = ctl.StackConfig(port=occ_port, data_dir=tmp_path / 'd_occ', token_file=ok_file,
+                                  tailscale_dir=ts1, repo_root=_Path(__file__).resolve().parents[1])
+        with pytest.raises(ctl.StackError, match='使用中'):
+            ctl.start_stack(cfg_occ, environ={})
+    finally:
+        occ.close()
+
+    # 4. Existing Funnel config -> refuses overwrite and rolls back own staff_server + tailscaled.
+    ts_exist = tmp_path / 'd_exist/tailscale'
+    existing_rule = {
+        'AllowFunnel': {'koko-care.tail68290e.ts.net:443': True},
+        'Web': {'koko-care.tail68290e.ts.net:443': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:18080'}}}},
+    }
+    meta_exist = _make_mock_tailscale_env(ts_exist, existing_funnel=existing_rule)
+    cfg_exist = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd_exist', token_file=ok_file,
+                                tailscale_dir=ts_exist, repo_root=_Path(__file__).resolve().parents[1])
+    with pytest.raises(ctl.StackError, match='既存のFunnel設定'):
+        ctl.start_stack(cfg_exist, environ={'PATH': _os.environ.get('PATH', '')})
+    m_ex = _json.loads(meta_exist.read_text())
+    assert m_ex['funnel'] == existing_rule  # untouched!
+    assert not (ts_exist / 'running.flag').exists()  # tailscaled rolled back!
+    assert not cfg_exist.ledger_file.exists()
+
+    # 5. Funnel enable failure -> rolls back staff_server + tailscaled cleanly.
+    ts_fail = tmp_path / 'd_fail/tailscale'
+    meta_fail = _make_mock_tailscale_env(ts_fail, fail_funnel_on=True)
+    cfg_fail = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd_fail', token_file=ok_file,
+                               tailscale_dir=ts_fail, repo_root=_Path(__file__).resolve().parents[1])
+    with pytest.raises(ctl.StackError, match='Funnel起動に失敗'):
+        ctl.start_stack(cfg_fail, environ={'PATH': _os.environ.get('PATH', '')})
+    assert not (ts_fail / 'running.flag').exists()
+    assert not cfg_fail.ledger_file.exists()
+
+    # 6. Double-start prevention while running.
+    ts_dup = tmp_path / 'd_dup/tailscale'
+    _make_mock_tailscale_env(ts_dup)
+    cfg_dup = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd_dup', token_file=ok_file,
+                              tailscale_dir=ts_dup, repo_root=_Path(__file__).resolve().parents[1])
+    ctl.start_stack(cfg_dup, environ={'PATH': _os.environ.get('PATH', '')})
+    try:
+        with pytest.raises(ctl.StackError, match='すでに起動中'):
+            ctl.start_stack(cfg_dup, environ={'PATH': _os.environ.get('PATH', '')})
+    finally:
+        res_stop = ctl.stop_stack(cfg_dup)
+        assert res_stop['ok'] is True
+
+
+def test_v19_staff_notify_ctl_ownership_pid_reuse_foreign_funnel_and_stop_failure_ledger(tmp_path):
+    """Verify PID reuse does not kill foreign processes, foreign Funnel is not stopped, and stop failures preserve stack_pids.json."""
+    import json as _json
+    import subprocess as _subprocess
+    import sys as _sys
+    from tools import staff_notify_ctl as ctl
+
+    # 1. PID reuse protection: spawn a benign foreign python process, write a ledger with wrong starttime/cmdline.
+    foreign = _subprocess.Popen([_sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        cfg_pid = ctl.StackConfig(port=_free_tcp_port(), data_dir=tmp_path / 'd_pid')
+        cfg_pid.run_dir.mkdir(parents=True, exist_ok=True)
+        ctl._write_ledger(cfg_pid, {
+            'host': '127.0.0.1', 'port': cfg_pid.port, 'notify_url': cfg_pid.notify_url,
+            'staff_server': {
+                'started_by_us': True, 'pid': foreign.pid, 'starttime': 1,
+                'cmdline_tokens': ['corridor.staff_server', str(cfg_pid.port)],
+            },
+            'tailscaled': {'started_by_us': False},
+            'funnel': {'started_by_us': False},
+        })
+        res = ctl.stop_stack(cfg_pid)
+        assert res['ok'] is True
+        assert foreign.poll() is None  # Foreign process MUST remain untouched!
+    finally:
+        foreign.terminate()
+        foreign.wait(timeout=5)
+
+    # 2. Foreign Funnel modification: stop MUST NOT turn off modified Funnel AND MUST preserve ledger!
+    ts_for = tmp_path / 'd_for/tailscale'
+    foreign_rule = {
+        'AllowFunnel': {'koko-care.tail68290e.ts.net:443': True},
+        'Web': {'koko-care.tail68290e.ts.net:443': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:19999'}}}},
+    }
+    meta_for = _make_mock_tailscale_env(ts_for, existing_funnel=foreign_rule)
+    cfg_for = ctl.StackConfig(port=8080, data_dir=tmp_path / 'd_for', tailscale_dir=ts_for)
+    cfg_for.run_dir.mkdir(parents=True, exist_ok=True)
+    ctl._write_ledger(cfg_for, {
+        'host': '127.0.0.1', 'port': 8080, 'notify_url': 'http://127.0.0.1:8080/api/notifications',
+        'staff_server': {'started_by_us': False},
+        'tailscaled': {'started_by_us': False},
+        'funnel': {'started_by_us': True, 'target': 'http://127.0.0.1:8080', 'https_port': 443},
+    })
+    res_for = ctl.stop_stack(cfg_for)
+    assert res_for['ok'] is False
+    assert cfg_for.ledger_file.exists()  # Ledger preserved on failure!
+    assert _json.loads(meta_for.read_text())['funnel'] == foreign_rule  # Foreign Funnel untouched!
+    st_for = ctl.status_stack(cfg_for)
+    assert st_for['ledger_present'] is True and st_for['last_stop_errors']
+
+
+def test_v19_external_mode_notify_runtime_contract_and_desktop_icon(tmp_path, monkeypatch):
+    """Verify CARE_EXTERNAL_MODE blocks staff-token fallback & notify_auth_token override, propagates CARE_NOTIFY_URL across all 3 robot clients, and desktop install uses single icon without touching safety gates."""
+    from corridor.notify import HttpResumePoller, HttpStaffNotifier, HttpStatusPublisher, _resolve_robot_auth_token
+    import importlib.util as _ilu
+    from pathlib import Path as _Path
+
+    staff_tok = 'staff-v19-contract-' + 'a' * 24
+    robot_tok = 'robot-v19-contract-' + 'b' * 24
+
+    # 1. External mode strictly uses CARE_ROBOT_TOKEN only (no fallback to CARE_NOTIFY_TOKEN, no explicit override).
+    monkeypatch.setenv('CARE_EXTERNAL_MODE', '1')
+    monkeypatch.setenv('CARE_NOTIFY_TOKEN', staff_tok)
+    monkeypatch.delenv('CARE_ROBOT_TOKEN', raising=False)
+    assert _resolve_robot_auth_token(staff_tok) == ''
+    assert _resolve_robot_auth_token(None) == ''
+
+    monkeypatch.setenv('CARE_ROBOT_TOKEN', robot_tok)
+    assert _resolve_robot_auth_token(staff_tok) == robot_tok
+    n = HttpStaffNotifier('http://127.0.0.1:18089/api/notifications', auth_token=staff_tok)
+    rp = HttpResumePoller('http://127.0.0.1:18089/api/notifications', auth_token=staff_tok)
+    sp = HttpStatusPublisher('http://127.0.0.1:18089/api/notifications', auth_token=staff_tok)
+    assert n._auth_headers()['X-Care-Token'] == robot_tok
+    assert rp._headers()['X-Care-Token'] == robot_tok
+    assert sp._headers()['X-Care-Token'] == robot_tok
+    assert rp.base_url == 'http://127.0.0.1:18089'
+    assert sp.base_url == 'http://127.0.0.1:18089'
+
+    # 2. Local mode preserves backward compatibility.
+    monkeypatch.delenv('CARE_EXTERNAL_MODE', raising=False)
+    assert _resolve_robot_auth_token('explicit-local') == 'explicit-local'
+    monkeypatch.delenv('CARE_ROBOT_TOKEN', raising=False)
+    assert _resolve_robot_auth_token(None) == staff_tok
+
+    # 2b. Runtime.__init__ propagates CARE_NOTIFY_URL across all 3 clients and ignores cfg['notify_auth_token'] in external mode.
+    monkeypatch.setenv('CARE_EXTERNAL_MODE', '1')
+    monkeypatch.setenv('CARE_ROBOT_TOKEN', robot_tok)
+    monkeypatch.setenv('CARE_NOTIFY_URL', 'http://127.0.0.1:18089/api/notifications')
+    rt_ext = runtime.Runtime(tmp_path / 'rt_ext', dict(CFG, notify_auth_token=staff_tok), infer=lambda *a, **kw: {})
+    try:
+        assert rt_ext.notifier.notifier.notify_url == 'http://127.0.0.1:18089/api/notifications'
+        assert rt_ext.notifier.notifier._auth_headers()['X-Care-Token'] == robot_tok
+        assert rt_ext.resume_poller is not None and rt_ext.resume_poller.base_url == 'http://127.0.0.1:18089'
+        assert rt_ext.resume_poller._headers()['X-Care-Token'] == robot_tok
+        assert rt_ext.status_publisher is not None and rt_ext.status_publisher.base_url == 'http://127.0.0.1:18089'
+        assert rt_ext.status_publisher._headers()['X-Care-Token'] == robot_tok
+    finally:
+        rt_ext.close()
+    monkeypatch.delenv('CARE_EXTERNAL_MODE', raising=False)
+    monkeypatch.delenv('CARE_NOTIFY_URL', raising=False)
+    rt_loc = runtime.Runtime(tmp_path / 'rt_loc', dict(CFG), infer=lambda *a, **kw: {})
+    try:
+        assert rt_loc.notifier.notifier.notify_url is None
+        assert rt_loc.resume_poller is None
+        assert rt_loc.status_publisher is None
+    finally:
+        rt_loc.close()
+
+    # 3. desktop/care_patrol_app.py install() updates single care-patrol-thesis.desktop to use staff_notify_ctl.py run-app.
+    app_path = _Path(__file__).resolve().parents[1] / 'desktop/care_patrol_app.py'
+    spec = _ilu.spec_from_file_location('care_patrol_app_v19_check', app_path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, 'HOME', tmp_path)
+    mod.install()
+    entries = list((tmp_path / '.local/share/applications').glob('*.desktop'))
+    assert len(entries) == 1 and entries[0].name == 'care-patrol-thesis.desktop'
+    content = entries[0].read_text(encoding='utf-8')
+    assert 'Name=ココ介護' in content
+    assert 'staff_notify_ctl.py' in content and 'run-app --' in content and '--external-base' in content

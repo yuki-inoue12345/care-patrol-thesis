@@ -522,11 +522,12 @@ class App:
 def install():
     # Desktop entry follows this Git checkout, not a copied stale script.
     target=Path(__file__).resolve()
+    ctl=target.parents[1]/'tools'/'staff_notify_ctl.py'
     apps=HOME/'.local/share/applications'; apps.mkdir(parents=True,exist_ok=True)
     # Standard desktop entry. No global changes, no auto-run at login.
     def quote(s): return '"'+str(s).replace('\\','\\\\').replace('"','\\"').replace('$','\\$').replace('`','\\`').replace('%','%%')+'"'
     desktop=apps/'care-patrol-thesis.desktop'
-    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココ介護\nExec='+quote(sys.executable)+' '+quote(target)+' --external-base\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
+    desktop.write_text('[Desktop Entry]\nType=Application\nName=ココ介護\nExec='+quote(sys.executable)+' '+quote(ctl)+' run-app -- '+quote(sys.executable)+' '+quote(target)+' --external-base\nIcon=applications-science\nTerminal=false\nCategories=Science;\n')
     print('アプリ登録完了: ココ介護',flush=True)
 
 
