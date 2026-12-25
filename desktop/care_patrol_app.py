@@ -278,7 +278,7 @@ class App:
         self.root=root; self.events=queue.Queue(); self.base=None; self.job=None
         self.audit_state='unknown'; self.audit_result=None; self.probe_ok=False
         self.base_ready=False; self.unclean=False; self.run=RunState(); self.deadline=None; self.after_probe=False
-        self.key_down=set(); self.key_release={}; self.run_dir=None
+        self.key_down=set(); self.key_release={}; self.run_dir=None; self._qr_win=None; self._qr_loading=False
         self.logdir=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d_%H%M%S_'),dir=self.state_dir()))
         self.status=tk.StringVar(value='Launcher2で自律移動の準備をしてください。')
         self.phase=tk.StringVar(value='未起動'); self.counters=tk.StringVar(value='WP – / 30　停止 0回　再開 0回')
@@ -311,6 +311,8 @@ class App:
         self.stopbasebtn=ttk.Button(row,text='基盤終了',command=self.stop_base)
         if not self.external_base: self.stopbasebtn.pack(side='left',padx=8)
         ttk.Button(row,text='詳細ログ',command=self.open_log).pack(side='right')
+        self.qrbtn=ttk.Button(row,text='職員用QRコード',command=self.open_staff_qr)
+        if self.external_base: self.qrbtn.pack(side='right',padx=(0,8))
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.bind('<KeyPress-c>',self.key_resume); root.bind('<KeyPress-C>',self.key_resume)
         root.bind('<KeyPress-q>',self.key_end); root.bind('<KeyPress-Q>',self.key_end)
@@ -421,6 +423,103 @@ class App:
     def open_log(self):
         try: subprocess.Popen(['xdg-open',str(self.run_dir or self.logdir)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         except OSError: self.mb.showinfo('詳細ログ',str(self.logdir))
+
+    def _load_staff_qr_module(self):
+        repo_root = str(CODE.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from desktop import staff_qr
+        return staff_qr
+
+    def open_staff_qr(self):
+        if self._qr_win is not None:
+            try:
+                if self._qr_win.winfo_exists():
+                    self._qr_win.lift()
+                    self._qr_win.focus_force()
+                    return
+            except Exception:
+                self._qr_win = None
+        if self._qr_loading:
+            return
+        self._qr_loading = True
+        try: self.qrbtn.configure(state='disabled')
+        except Exception: pass
+
+        def _worker():
+            url = None
+            matrix = None
+            err = None
+            try:
+                mod = self._load_staff_qr_module()
+                url, matrix = mod.prepare_staff_qr_payload(ctl_path=CODE.parent / 'tools' / 'staff_notify_ctl.py')
+            except Exception as exc:
+                err = exc
+            try:
+                self.root.after(0, lambda: self._on_staff_qr_ready(url, matrix, err))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_staff_qr_ready(self, invite_url, matrix, err):
+        self._qr_loading = False
+        try: self.qrbtn.configure(state='normal')
+        except Exception: pass
+        if err is not None:
+            self.mb.showerror('職員用QRコード', str(err), parent=self.root)
+            return
+        self._show_staff_qr_window(invite_url, matrix)
+
+    def _show_staff_qr_window(self, invite_url, matrix):
+        holder = {'url': invite_url}
+        win = self.tk.Toplevel(self.root)
+        self._qr_win = win
+        win.title('職員用QRコード')
+        win.resizable(False, False)
+        box = self.ttk.Frame(win, padding=18)
+        box.pack(fill='both', expand=True)
+
+        n = len(matrix)
+        quiet = 4
+        mod_px = max(4, min(8, 360 // (n + 2 * quiet)))
+        canvas_px = (n + 2 * quiet) * mod_px
+        cv = self.tk.Canvas(box, width=canvas_px, height=canvas_px, bg='#FFFFFF', highlightthickness=1, highlightbackground='#CCCCCC')
+        cv.pack(pady=(0, 12))
+        for r, row_bits in enumerate(matrix):
+            y0 = (r + quiet) * mod_px
+            y1 = y0 + mod_px
+            for c, dark in enumerate(row_bits):
+                if dark:
+                    x0 = (c + quiet) * mod_px
+                    cv.create_rectangle(x0, y0, x0 + mod_px, y1, fill='#000000', outline='')
+
+        self.ttk.Label(box, text='スマートフォンのカメラで読み取ってください', font=('Sans', 12, 'bold')).pack(pady=(0, 4))
+        copy_msg = self.tk.StringVar(value='※ 職員専用の秘密リンクです（外部共有禁止）')
+        self.ttk.Label(box, textvariable=copy_msg, foreground='#555555').pack(pady=(0, 12))
+
+        def _copy_invite():
+            u = holder.get('url')
+            if not u:
+                return
+            win.clipboard_clear()
+            win.clipboard_append(u)
+            try: win.update()
+            except Exception: pass
+            copy_msg.set('招待リンクをクリップボードにコピーしました')
+
+        def _close_qr():
+            holder['url'] = None
+            if self._qr_win is win:
+                self._qr_win = None
+            try: win.destroy()
+            except Exception: pass
+
+        btn_row = self.ttk.Frame(box)
+        btn_row.pack(fill='x')
+        self.ttk.Button(btn_row, text='招待リンクをコピー', command=_copy_invite).pack(side='left', fill='x', expand=True, padx=(0, 6))
+        self.ttk.Button(btn_row, text='閉じる', command=_close_qr).pack(side='left', fill='x', expand=True, padx=(6, 0))
+        win.protocol('WM_DELETE_WINDOW', _close_qr)
     def close(self):
         if self.job or self.base or self.unclean:
             self.mb.showinfo('終了','巡回・基盤の終了を確認してから閉じてください。終了未確認の場合は独立停止を維持し、責任者が確認してください。',parent=self.root)

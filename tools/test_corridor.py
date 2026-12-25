@@ -5667,3 +5667,461 @@ def test_v19_2_invite_url_generation_backend_session_and_token_rotation(tmp_path
         assert r_old.status_code == 401
         r_new = fc2.open('/api/session', method='POST', data=_json.dumps({'token': extracted_v2}).encode(), headers=csrf_hdrs, base_url='https://koko-care.tail68290e.ts.net')
         assert r_new.status_code == 200
+
+
+def test_v19_3_staff_qr_payload_decode_matches_invite_url_and_blocks_stopped_stack(tmp_path):
+    """Verify desktop.staff_qr delegates to staff_notify_ctl invite-url, decodes back to the exact official invite URL without robot token or disk writes, and fails cleanly when stack or Funnel is unavailable."""
+    import os as _os
+    from pathlib import Path as _Path
+    from desktop import staff_qr
+    from tools import staff_notify_ctl as ctl
+
+    port = _free_tcp_port()
+    data_dir = tmp_path / 'data'
+    ts_dir = data_dir / 'tailscale'
+    _make_mock_tailscale_env(ts_dir)
+
+    staff_tok = 'staff-v193-qr-' + 'a' * 50
+    robot_tok = 'robot-v193-qr-' + 'b' * 50
+    tok_file = tmp_path / 'notify_tokens.env'
+    tok_file.write_text(f'CARE_NOTIFY_TOKEN={staff_tok}\nCARE_ROBOT_TOKEN={robot_tok}\n', encoding='utf-8')
+    tok_file.chmod(0o600)
+
+    repo_root = _Path(__file__).resolve().parents[1]
+    ctl_path = repo_root / 'tools' / 'staff_notify_ctl.py'
+    cfg = ctl.StackConfig(
+        host='127.0.0.1', port=port, data_dir=data_dir,
+        token_file=tok_file, tailscale_dir=ts_dir, repo_root=repo_root,
+    )
+    extra = [
+        '--host', '127.0.0.1', '--port', str(port),
+        '--data-dir', str(data_dir),
+        '--token-file', str(tok_file),
+        '--tailscale-dir', str(ts_dir),
+    ]
+
+    # 1. Stopped stack -> raises clear StaffQRError, no QR returned.
+    with pytest.raises(staff_qr.StaffQRError, match='起動していません'):
+        staff_qr.prepare_staff_qr_payload(ctl_path=ctl_path, extra_args=extra)
+
+    # 2. Running stack -> QR payload matches official invite-url byte-for-byte, excludes robot token, decodes cleanly.
+    ctl.start_stack(cfg, environ={'PATH': _os.environ.get('PATH', '')})
+    try:
+        expected_url = ctl.build_staff_invite_url(cfg, environ={})
+        before_files = set(tmp_path.rglob('*'))
+        url, mat = staff_qr.prepare_staff_qr_payload(ctl_path=ctl_path, extra_args=extra)
+        after_files = set(tmp_path.rglob('*'))
+
+        assert url == expected_url
+        assert url.startswith('https://') and '#invite=' in url
+        assert staff_tok in url
+        assert robot_tok not in url
+        # No QR image or invite URL file written to disk
+        new_files = [f for f in (after_files - before_files) if f.is_file() and f.suffix.lower() in ('.png', '.jpg', '.bmp', '.svg', '.txt', '.url')]
+        assert new_files == []
+
+        # Matrix validity: square, odd >= 21, standard 7x7 finder corners dark
+        n = len(mat)
+        assert n >= 21 and n % 4 == 1 and all(len(row) == n for row in mat)
+        assert mat[0][0] is True and mat[0][n - 1] is True and mat[n - 1][0] is True
+
+        # Strict independent ISO/IEC 18004 zero-error QR decode (verifies finders, timing, alignment,
+        # both format copies, both version copies, unmasking, RS zero-syndrome on every block, and payload).
+        def _decode_qr_strict_iso18004(qmat):
+            sz = len(qmat)
+            ver = (sz - 17) // 4
+            assert sz == ver * 4 + 17 and 1 <= ver <= 14
+            # Verify 3 finder patterns (7x7) and separators
+            for fr, fc in ((0, 0), (0, sz - 7), (sz - 7, 0)):
+                for dr in range(-1, 8):
+                    for dc in range(-1, 8):
+                        rr, cc = fr + dr, fc + dc
+                        if 0 <= rr < sz and 0 <= cc < sz:
+                            if 0 <= dr <= 6 and 0 <= dc <= 6:
+                                exp = (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4))
+                            else:
+                                exp = False
+                            assert qmat[rr][cc] is exp
+            # Timing patterns and fixed dark module
+            for i in range(8, sz - 8):
+                assert qmat[6][i] is (i % 2 == 0)
+                assert qmat[i][6] is (i % 2 == 0)
+            assert qmat[sz - 8][8] is True
+            # Format info: both copies identical and BCH(15,5) remainder == 0
+            f1 = 0
+            for i in range(6):
+                f1 = (f1 << 1) | int(qmat[8][i])
+            f1 = (f1 << 1) | int(qmat[8][7])
+            f1 = (f1 << 1) | int(qmat[8][8])
+            f1 = (f1 << 1) | int(qmat[7][8])
+            for i in range(6):
+                f1 = (f1 << 1) | int(qmat[5 - i][8])
+            f2 = 0
+            for i in range(7):
+                f2 = (f2 << 1) | int(qmat[sz - 1 - i][8])
+            for i in range(7, -1, -1):
+                f2 = (f2 << 1) | int(qmat[8][sz - 1 - i])
+            assert f1 == f2
+            raw_f = f1 ^ 0x5412
+            rem_f = raw_f
+            for i in range(14, 9, -1):
+                if (rem_f >> i) & 1:
+                    rem_f ^= 0x537 << (i - 10)
+            assert rem_f == 0
+            ec_ind = (raw_f >> 13) & 0b11
+            mask_id = (raw_f >> 10) & 0b111
+            assert ec_ind == 0  # ECC Level M
+            # Version info (V7+): both copies identical and BCH(18,6) remainder == 0
+            if ver >= 7:
+                v1 = 0
+                v2 = 0
+                for i in range(18):
+                    rr = i // 3
+                    cc = sz - 11 + (i % 3)
+                    if qmat[rr][cc]:
+                        v1 |= (1 << i)
+                    if qmat[cc][rr]:
+                        v2 |= (1 << i)
+                assert v1 == v2 and (v1 >> 12) == ver
+                rem_v = v1
+                for i in range(17, 11, -1):
+                    if (rem_v >> i) & 1:
+                        rem_v ^= 0x1F25 << (i - 12)
+                assert rem_v == 0
+            # Build independent function-module mask (not calling encoder internals)
+            is_fn = [[False] * sz for _ in range(sz)]
+            for fr, fc in ((0, 0), (0, sz - 7), (sz - 7, 0)):
+                for dr in range(-1, 8):
+                    for dc in range(-1, 8):
+                        rr, cc = fr + dr, fc + dc
+                        if 0 <= rr < sz and 0 <= cc < sz:
+                            is_fn[rr][cc] = True
+            for i in range(8, sz - 8):
+                is_fn[6][i] = True
+                is_fn[i][6] = True
+            for i in range(9):
+                is_fn[8][i] = True
+                is_fn[i][8] = True
+            for i in range(8):
+                is_fn[8][sz - 1 - i] = True
+                is_fn[sz - 1 - i][8] = True
+            is_fn[sz - 8][8] = True
+            if ver >= 7:
+                for i in range(18):
+                    rr = i // 3
+                    cc = sz - 11 + (i % 3)
+                    is_fn[rr][cc] = True
+                    is_fn[cc][rr] = True
+            align_tbl = {
+                1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+                7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+                11: [6, 30, 54], 12: [6, 32, 58], 13: [6, 34, 62], 14: [6, 26, 46, 66],
+            }
+            coords = align_tbl[ver]
+            last_c = coords[-1] if coords else -1
+            for r0 in coords:
+                for c0 in coords:
+                    if (r0 == 6 and c0 == 6) or (r0 == 6 and c0 == last_c) or (r0 == last_c and c0 == 6):
+                        continue
+                    for dr in range(-2, 3):
+                        for dc in range(-2, 3):
+                            assert qmat[r0 + dr][c0 + dc] is (max(abs(dr), abs(dc)) != 1)
+                            is_fn[r0 + dr][c0 + dc] = True
+            # Unmask and read codewords
+            def _mcond(m, r, c):
+                if m == 0: return (r + c) % 2 == 0
+                if m == 1: return r % 2 == 0
+                if m == 2: return c % 3 == 0
+                if m == 3: return (r + c) % 3 == 0
+                if m == 4: return (r // 2 + c // 3) % 2 == 0
+                if m == 5: return (r * c) % 2 + (r * c) % 3 == 0
+                if m == 6: return ((r * c) % 2 + (r * c) % 3) % 2 == 0
+                return ((r + c) % 2 + (r * c) % 3) % 2 == 0
+            bits = []
+            upward = True
+            col = sz - 1
+            while col > 0:
+                if col == 6:
+                    col -= 1
+                rows = range(sz - 1, -1, -1) if upward else range(sz)
+                for r in rows:
+                    for dc in (0, -1):
+                        c = col + dc
+                        if not is_fn[r][c]:
+                            b = qmat[r][c]
+                            if _mcond(mask_id, r, c):
+                                b = not b
+                            bits.append(int(b))
+                col -= 2
+                upward = not upward
+            ecc_tbl = {
+                1: (26, 10, 1, 16, 0, 0), 2: (44, 16, 1, 28, 0, 0), 3: (70, 26, 1, 44, 0, 0),
+                4: (100, 18, 2, 32, 0, 0), 5: (134, 24, 2, 43, 0, 0), 6: (172, 16, 4, 27, 0, 0),
+                7: (196, 18, 4, 31, 0, 0), 8: (242, 22, 2, 38, 2, 39), 9: (292, 22, 3, 36, 2, 37),
+                10: (346, 26, 4, 43, 1, 44), 11: (404, 30, 1, 50, 4, 51), 12: (466, 22, 6, 36, 2, 37),
+                13: (532, 22, 8, 37, 1, 38), 14: (581, 24, 4, 40, 5, 41),
+            }
+            tot_cw, ec_len, g1b, g1d, g2b, g2d = ecc_tbl[ver]
+            cws = []
+            for i in range(0, tot_cw * 8, 8):
+                val = 0
+                for j in range(8):
+                    val = (val << 1) | bits[i + j]
+                cws.append(val)
+            blens = [g1d] * g1b + [g2d] * g2b
+            blocks = [[] for _ in blens]
+            idx = 0
+            for pos in range(max(blens)):
+                for b_i, bl in enumerate(blens):
+                    if pos < bl:
+                        blocks[b_i].append(cws[idx])
+                        idx += 1
+            eccs = [[] for _ in blens]
+            for pos in range(ec_len):
+                for b_i in range(len(blens)):
+                    eccs[b_i].append(cws[idx])
+                    idx += 1
+            # Verify RS syndrome == 0 at all roots alpha^0..alpha^(ec_len-1) in GF(256)
+            def _gf_m(a, b):
+                res = 0
+                for _ in range(8):
+                    if b & 1:
+                        res ^= a
+                    hi = a & 0x80
+                    a = (a << 1) & 0xFF
+                    if hi:
+                        a ^= 0x1D
+                    b >>= 1
+                return res
+            for blk, ec in zip(blocks, eccs):
+                full_cw = blk + ec
+                root = 1
+                for _ in range(ec_len):
+                    acc = 0
+                    for byte in full_cw:
+                        acc = _gf_m(acc, root) ^ byte
+                    assert acc == 0  # Zero RS syndrome (0 bit errors)
+                    root = _gf_m(root, 2)
+            # Decode Byte-mode payload
+            dbits = []
+            for blk in blocks:
+                for byte in blk:
+                    for j in range(7, -1, -1):
+                        dbits.append((byte >> j) & 1)
+            mode = 0
+            for j in range(4):
+                mode = (mode << 1) | dbits[j]
+            assert mode == 0b0100
+            cc_len = 8 if ver <= 9 else 16
+            cnt = 0
+            for j in range(4, 4 + cc_len):
+                cnt = (cnt << 1) | dbits[j]
+            raw_out = bytearray()
+            pos = 4 + cc_len
+            for _ in range(cnt):
+                val = 0
+                for j in range(8):
+                    val = (val << 1) | dbits[pos + j]
+                pos += 8
+                raw_out.append(val)
+            return raw_out.decode('utf-8')
+
+        # 1) Mandatory strict ISO/IEC 18004 zero-error decode on official invite URL + realistic 64-char random tokens
+        assert _decode_qr_strict_iso18004(mat) == expected_url
+        import secrets as _secrets
+        for _sample_tok in (_secrets.token_hex(32), _secrets.token_urlsafe(48)[:64]):
+            _sample_url = f'https://koko-care.tail68290e.ts.net/#invite={_sample_tok}'
+            assert _decode_qr_strict_iso18004(staff_qr.encode_qr_matrix(_sample_url)) == _sample_url
+
+        # 2) External image decoder checks (pyzbar when available; OpenCV detect + quirc-aware decode)
+        try:
+            import numpy as _np
+            def _render_qr(qmat, *, quiet=4, scale=8):
+                qn = len(qmat)
+                dim = (qn + 2 * quiet) * scale
+                arr = _np.full((dim, dim), 255, dtype=_np.uint8)
+                for rr in range(qn):
+                    for cc in range(qn):
+                        if qmat[rr][cc]:
+                            y0 = (rr + quiet) * scale
+                            x0 = (cc + quiet) * scale
+                            arr[y0:y0 + scale, x0:x0 + scale] = 0
+                return arr
+            img = _render_qr(mat, quiet=4, scale=8)
+            try:
+                from pyzbar.pyzbar import decode as _zbar_decode
+                zres = _zbar_decode(img)
+                assert len(zres) == 1 and zres[0].data.decode('utf-8') == expected_url
+            except ImportError:
+                pass
+            try:
+                import cv2 as _cv2
+                det = _cv2.QRCodeDetector()
+                det_ok, det_pts = det.detect(img)
+                assert det_ok and det_pts is not None
+                # Probe whether this OpenCV build has quirc decoding linked (Debian/Ubuntu 22.04 libopencv omits quirc)
+                probe_img = _render_qr(staff_qr.encode_qr_matrix('HELLO'), quiet=4, scale=8)
+                probe_txt, _, _ = det.detectAndDecode(probe_img)
+                if probe_txt == 'HELLO':
+                    cv_txt, _, _ = det.detectAndDecode(img)
+                    assert cv_txt == expected_url
+            except ImportError:
+                pass
+        except ImportError:
+            pass
+
+        # 3. Funnel disabled while stack is still running -> fails cleanly without leaking tokens.
+        meta_p = ts_dir / 'mock_state.json'
+        import json as _json
+        mdata = _json.loads(meta_p.read_text(encoding='utf-8'))
+        saved_funnel = mdata.get('funnel', {})
+        mdata['funnel'] = {}
+        meta_p.write_text(_json.dumps(mdata), encoding='utf-8')
+        try:
+            with pytest.raises(staff_qr.StaffQRError) as exc_info:
+                staff_qr.prepare_staff_qr_payload(ctl_path=ctl_path, extra_args=extra)
+            assert staff_tok not in str(exc_info.value)
+            assert robot_tok not in str(exc_info.value)
+        finally:
+            mdata['funnel'] = saved_funnel
+            meta_p.write_text(_json.dumps(mdata), encoding='utf-8')
+    finally:
+        res_stop = ctl.stop_stack(cfg)
+        assert res_stop['ok'] is True
+
+    # 4. After stop -> again rejected cleanly.
+    with pytest.raises(staff_qr.StaffQRError, match='起動していません'):
+        staff_qr.prepare_staff_qr_payload(ctl_path=ctl_path, extra_args=extra)
+
+
+def test_v19_3_gui_staff_qr_dialog_copy_close_and_non_interference(tmp_path):
+    """Verify GUI staff QR dialog labels, high-contrast canvas, explicit-only clipboard copy, error handling, and zero interference with patrol/stop state using a headless mock Tk harness."""
+    import importlib.util as _ilu
+    from pathlib import Path as _Path
+    from desktop.staff_qr import StaffQRError, encode_qr_matrix
+
+    app_path = _Path(__file__).resolve().parents[1] / 'desktop/care_patrol_app.py'
+    spec = _ilu.spec_from_file_location('care_patrol_app_v193_check', app_path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Headless mock Tk/Ttk objects to verify exact dialog behavior without X11
+    created_wins = []
+    errors_shown = []
+
+    class _FakeVar:
+        def __init__(self, value=''):
+            self.v = value
+        def set(self, v):
+            self.v = v
+        def get(self):
+            return self.v
+
+    class _FakeWidget:
+        def __init__(self, kind, parent=None, **kw):
+            self.kind = kind
+            self.parent = parent
+            self.kw = dict(kw)
+            self.packed = False
+            self.rects = []
+        def pack(self, **_kw):
+            self.packed = True
+            return self
+        def configure(self, **kw):
+            self.kw.update(kw)
+        def create_rectangle(self, x0, y0, x1, y1, **kw):
+            self.rects.append((x0, y0, x1, y1, kw))
+
+    class _FakeToplevel(_FakeWidget):
+        def __init__(self, parent=None):
+            super().__init__('Toplevel', parent)
+            self.title_text = ''
+            self.clipboard = []
+            self.destroyed = False
+            self.protocols = {}
+            self.widgets = []
+            created_wins.append(self)
+        def title(self, t): self.title_text = t
+        def resizable(self, *_a): pass
+        def protocol(self, name, fn): self.protocols[name] = fn
+        def clipboard_clear(self): self.clipboard.clear()
+        def clipboard_append(self, s): self.clipboard.append(s)
+        def update(self): pass
+        def winfo_exists(self): return not self.destroyed
+        def lift(self): pass
+        def focus_force(self): pass
+        def destroy(self): self.destroyed = True
+
+    def _rec(kind):
+        def _factory(parent=None, **kw):
+            w = _FakeWidget(kind, parent, **kw)
+            if created_wins:
+                created_wins[-1].widgets.append(w)
+            return w
+        return _factory
+
+    fake_tk = type('TK', (), {
+        'Toplevel': _FakeToplevel,
+        'Canvas': staticmethod(_rec('Canvas')),
+        'StringVar': _FakeVar,
+    })()
+    fake_ttk = type('TTK', (), {
+        'Frame': staticmethod(_rec('Frame')),
+        'Label': staticmethod(_rec('Label')),
+        'Button': staticmethod(_rec('Button')),
+    })()
+    fake_mb = type('MB', (), {
+        'showerror': staticmethod(lambda title, msg, **_kw: errors_shown.append((title, msg))),
+    })()
+
+    # Create a minimal App instance without calling real Tk()
+    app = object.__new__(mod.App)
+    app.external_base = True
+    app.tk = fake_tk
+    app.ttk = fake_ttk
+    app.mb = fake_mb
+    app.root = _FakeWidget('Root')
+    app.qrbtn = _FakeWidget('Button')
+    app._qr_win = None
+    app._qr_loading = True
+    app.job = 'mock-running-patrol'
+    app.base = None
+    app.unclean = False
+
+    # 1. Error path -> shows error dialog, does NOT open QR window, re-enables button.
+    app._on_staff_qr_ready(None, None, StaffQRError('通知スタックが起動していません。'))
+    assert app._qr_loading is False
+    assert app.qrbtn.kw.get('state') == 'normal'
+    assert len(created_wins) == 0
+    assert len(errors_shown) == 1 and '起動していません' in errors_shown[0][1]
+
+    # 2. Success path -> opens QR window with required labels, high-contrast canvas, explicit-only copy.
+    invite_url = 'https://koko-care.tail68290e.ts.net/#invite=' + 'a' * 64
+    mat = encode_qr_matrix(invite_url)
+    app._on_staff_qr_ready(invite_url, mat, None)
+    assert len(created_wins) == 1
+    win = created_wins[0]
+    assert win.title_text == '職員用QRコード'
+    assert win.clipboard == []  # Never copied automatically!
+
+    labels = [w.kw.get('text') for w in win.widgets if w.kind == 'Label' and 'text' in w.kw]
+    assert 'スマートフォンのカメラで読み取ってください' in labels
+    canvases = [w for w in win.widgets if w.kind == 'Canvas']
+    assert len(canvases) == 1 and canvases[0].kw.get('bg') == '#FFFFFF'
+    dark_count = sum(1 for row in mat for v in row if v)
+    assert len(canvases[0].rects) == dark_count
+    assert all(r[4].get('fill') == '#000000' for r in canvases[0].rects)
+
+    buttons = {w.kw.get('text'): w.kw.get('command') for w in win.widgets if w.kind == 'Button'}
+    assert '招待リンクをコピー' in buttons and '閉じる' in buttons
+
+    # 3. Explicit copy button copies exact invite URL.
+    buttons['招待リンクをコピー']()
+    assert win.clipboard == [invite_url]
+
+    # 4. Closing QR window destroys only QR window and does NOT affect patrol job or main GUI state.
+    buttons['閉じる']()
+    assert win.destroyed is True
+    assert app._qr_win is None
+    assert app.job == 'mock-running-patrol'
+    assert app.unclean is False
