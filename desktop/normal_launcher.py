@@ -78,6 +78,17 @@ def _mux_sample(endpoints, bad, previous_gid):
     return gid, not unknown
 
 
+# Nav only: 3 s discovery + 3 s service discovery + 15 s reply + startup/check overhead.
+NAV_REPLY_TIMEOUT = 15
+NAV_PREFLIGHT_TIMEOUT = 30
+
+
+def _check_base(nodes, scans):
+    require(all('/'+name in nodes for name in BASE_NODES), '実機基本の接続不足')
+    require(len(scans)==2 and time.monotonic()-min(scans.values()) < 2, 'LiDAR未確認')
+    return actual_driver(launch_process('roboteq.launch.py'), OVERLAY)
+
+
 def preflight(nav):
     import rclpy
     from sensor_msgs.msg import LaserScan
@@ -113,12 +124,18 @@ def preflight(nav):
             identified = resolved
         if nav:
             require(identified, '/cmd_vel: 期限内に単一の /twist_mux を確認できません')
-            require(all('/'+name in nodes for name in BASE_NODES), '実機基本の接続不足')
-            require(len(scans)==2 and time.monotonic()-min(scans.values()) < 2, 'LiDAR未確認')
-            actual_driver(launch_process('roboteq.launch.py'), OVERLAY)
-            p = params(node,'roboteq_ros2_driver',['drive_diagnostics_active_queries','wheel_circumference'])
+            driver_pid = _check_base(nodes, scans)
+            p = params(node, 'roboteq_ros2_driver',
+                       ['drive_diagnostics_active_queries', 'wheel_circumference'],
+                       response_timeout=NAV_REPLY_TIMEOUT)
             require(p['drive_diagnostics_active_queries'] is False and p['wheel_circumference'] ==
                     driver['roboteq_ros2_driver']['ros__parameters']['wheel_circumference'], '実効設定不一致')
+            # The original graph and scan timestamps may be stale after the service call.
+            endpoints = []
+            nodes, bad = graph_snapshot(node, True, False, cmd_vel_info=endpoints)
+            _, resolved = _mux_sample(endpoints, bad, mux_gid)
+            require(resolved, '/cmd_vel: パラメータ取得後に /twist_mux 未確認')
+            require(_check_base(nodes, scans) == driver_pid, 'Roboteqのプロセス変更')
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
@@ -165,7 +182,7 @@ def adapt(base, path):
                     'source /opt/ros/jazzy/setup.bash; source "$1/bash/activate_koko_env.sh"; '
                     'source "$1/install/setup.bash"; exec /usr/bin/python3 -B "$2" "$3"',
                     'inspect',str(ROOT),__file__,'--before-nav' if nav else '--before-base'],
-                    capture_output=True,text=True,timeout=20)
+                    capture_output=True, text=True, timeout=NAV_PREFLIGHT_TIMEOUT if nav else 20)
                 require(result.returncode == 0, result.stderr[-500:] or '起動条件未確認')
                 return True
             except Exception as exc:

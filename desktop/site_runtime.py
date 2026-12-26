@@ -200,23 +200,24 @@ def check_limits(driver, ctrl, smooth):
             and smooth.get('min_velocity') == [-.15,0.,-.9])
 
 
-def query(node, service, path, request):
+def query(node, service, path, request, *, response_timeout=3):
     import rclpy
     client = node.create_client(service, path)
     try:
         require(client.wait_for_service(timeout_sec=3), path+' 未接続')
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(node, future, timeout_sec=3)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=response_timeout)
         require(future.done(), path+' 応答なし')
         return future.result()
     finally:
         node.destroy_client(client)
 
 
-def params(node, name, keys):
+def params(node, name, keys, *, response_timeout=3):
     from rcl_interfaces.srv import GetParameters
     from rclpy.parameter import parameter_value_to_python
-    response = query(node, GetParameters, '/'+name+'/get_parameters', GetParameters.Request(names=keys))
+    response = query(node, GetParameters, '/'+name+'/get_parameters', GetParameters.Request(names=keys),
+                     response_timeout=response_timeout)
     return dict(zip(keys, (parameter_value_to_python(v) for v in response.values), strict=True))
 
 

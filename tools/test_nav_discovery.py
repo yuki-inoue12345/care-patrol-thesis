@@ -69,7 +69,7 @@ def graph(monkeypatch):
     monkeypatch.setattr(launcher, 'local_check', lambda: None)
     monkeypatch.setattr(launcher, 'launch_process', lambda name: None)
     monkeypatch.setattr(launcher, 'actual_driver', driver)
-    monkeypatch.setattr(launcher, 'params', lambda *a: dict(
+    monkeypatch.setattr(launcher, 'params', lambda *a, response_timeout=3: dict(
         drive_diagnostics_active_queries=g.active, wheel_circumference=g.wheel))
     g.node = node
     return g
@@ -79,7 +79,7 @@ def graph(monkeypatch):
 def test_discovery(graph, frames):
     graph.frames = frames
     launcher.preflight(True)
-    assert graph.checked and graph.closed and graph.calls == 12
+    assert graph.checked and graph.closed and graph.now == 3 and graph.calls == 13
 
 
 @pytest.mark.parametrize('frames', [[[unknown]], [[unknown], []], [[]], [[mux], []],
@@ -144,3 +144,95 @@ def test_base_and_common_still_strict(graph):
     with pytest.raises(ValueError, match='起動競合'):
         launcher.preflight(False)
     assert graph.now == .25 and graph.closed
+
+
+@pytest.fixture
+def service(graph, monkeypatch):
+    """Exercise the real params/query pair without starting a ROS client."""
+    import rclpy
+    from rclpy.parameter import Parameter
+
+    g = graph
+    g.delay, g.available, g.destroyed, g.requests = 5.002, True, False, []
+    g.during = lambda: None
+    g.values = [False, .594]
+    future = NS(done=lambda: g.done, result=lambda: NS(values=[
+        Parameter('test', value=v).get_parameter_value() for v in g.values]))
+
+    def wait(timeout_sec):
+        assert timeout_sec == 3
+        return g.available
+
+    def request(req):
+        g.requests.append(list(req.names))
+        return future
+
+    def complete(node, pending, timeout_sec):
+        assert pending is future
+        g.response_timeout = timeout_sec
+        g.during()
+        g.now += min(g.delay, timeout_sec)
+        rclpy.spin_once(node, timeout_sec=0)  # dispatch simulated scan callbacks
+        g.done = g.delay <= timeout_sec
+
+    def create(srv, path):
+        assert path == '/roboteq_ros2_driver/get_parameters'
+        return NS(wait_for_service=wait, call_async=request)
+
+    g.node.create_client = create
+    g.node.destroy_client = lambda client: setattr(g, 'destroyed', True)
+    monkeypatch.setattr(launcher, 'params', site.params)
+    monkeypatch.setattr(rclpy, 'spin_until_future_complete', complete)
+    return g
+
+
+@pytest.mark.parametrize('delay', [5.002, 8.576, 10.5, 14.9])
+def test_delayed_roboteq_reply(service, delay):
+    service.delay = delay
+    launcher.preflight(True)
+    assert service.requests == [['drive_diagnostics_active_queries', 'wheel_circumference']]
+    assert service.response_timeout == 15 and service.destroyed and service.closed
+
+
+@pytest.mark.parametrize('available', [True, False])
+def test_no_roboteq_reply(service, available):
+    service.available = available
+    service.delay = float('inf')
+    with pytest.raises(ValueError, match='応答なし' if available else '未接続'):
+        launcher.preflight(True)
+    assert service.destroyed and service.closed and len(service.requests) == int(available)
+
+
+@pytest.mark.parametrize('values', [[True, .594], [False, .6283], [False], [False, .594, 1]])
+def test_bad_delayed_parameters(service, values):
+    service.values = values
+    with pytest.raises(ValueError, match='実効設定不一致|zip'):
+        launcher.preflight(True)
+    assert service.destroyed and service.closed
+
+
+@pytest.mark.parametrize('key,value,reason', [
+    ('scans', False, 'LiDAR'), ('nodes', ['twist_mux'], '実機基本'),
+    ('frames', [[]], 'cmd_vel'), ('frames', [[unknown]], 'cmd_vel'),
+    ('frames', [[endpoint(MUX, 2)]], 'cmd_vel'), ('extra', {'/stop': [foreign]}, '起動競合'),
+    ('driver', False, 'driver mismatch'),
+])
+def test_change_during_query(service, key, value, reason):
+    service.during = lambda: setattr(service, key, value)
+    with pytest.raises(ValueError, match=reason):
+        launcher.preflight(True)
+    assert service.destroyed and service.closed
+
+
+def test_other_callers_keep_three_seconds(service):
+    with pytest.raises(ValueError, match='応答なし'):
+        site.params(service.node, 'roboteq_ros2_driver', ['wheel_circumference'])
+    assert service.response_timeout == 3 and service.destroyed
+
+
+def test_driver_replaced_during_query(service, monkeypatch):
+    pids = iter([101, 102])
+    monkeypatch.setattr(launcher, 'actual_driver', lambda *a: next(pids))
+    with pytest.raises(ValueError, match='プロセス変更'):
+        launcher.preflight(True)
+    assert service.destroyed and service.closed
