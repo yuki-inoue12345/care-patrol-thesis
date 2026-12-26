@@ -151,11 +151,16 @@ def conflict(nodes, pubs, base, nav):
     return issues
 
 
-def graph_snapshot(node, base, nav):
+def graph_snapshot(node, base, nav, *, cmd_vel_info=None):
     nodes = [ns.rstrip('/')+'/'+n for n, ns in node.get_node_names_and_namespaces()]
-    pubs = {t:[p.node_namespace.rstrip('/')+'/'+p.node_name for p in node.get_publishers_info_by_topic(t)]
-                for t in (*STOP_TOPICS, *NAV_OUTPUTS, '/cmd_vel','/odom','/roboteq/drive_diagnostics',
-                          *['/'+a+'/_action/status' for a in ACTIONS])}
+    pubs = {}
+    for topic in (*STOP_TOPICS, *NAV_OUTPUTS, '/cmd_vel', '/odom', '/roboteq/drive_diagnostics',
+                  *['/'+a+'/_action/status' for a in ACTIONS]):
+        endpoints = node.get_publishers_info_by_topic(topic)
+        if topic == '/cmd_vel' and cmd_vel_info is not None:
+            # Expose the very same endpoints used for conflict detection, without a second graph read.
+            cmd_vel_info.extend(endpoints)
+        pubs[topic] = [p.node_namespace.rstrip('/')+'/'+p.node_name for p in endpoints]
     return nodes, conflict(nodes, pubs, base, nav)
 
 

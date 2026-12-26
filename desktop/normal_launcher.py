@@ -57,6 +57,27 @@ def launch_process(filename):
     return proc
 
 
+def _mux_sample(endpoints, bad, previous_gid):
+    """Only a single unnamed Jazzy endpoint may wait. Never waive another conflict."""
+    issue = '起動競合 '+str(bad)
+    if not endpoints:
+        require(not bad, issue)
+        return previous_gid, False
+    require(len(endpoints) == 1, '起動競合 /cmd_vel: Publisher重複')
+    ep = endpoints[0]
+    identity = (ep.node_namespace, ep.node_name)
+    unknown = identity == ('_NODE_NAMESPACE_UNKNOWN_', '_NODE_NAME_UNKNOWN_')
+    if unknown:
+        require(bad == ['publisher:/cmd_vel'], issue)
+    else:
+        require(not bad and identity == ('/', 'twist_mux'), issue)
+    # Jazzy rmw_gid_t has 16 bytes. Never infer continuity from a missing or zero GID.
+    gid = bytes(getattr(ep, 'endpoint_gid', ()) or ())
+    require(len(gid) == 16 and any(gid), '/cmd_vel: Endpoint GID未確認')
+    require(previous_gid is None or previous_gid == gid, '起動競合 /cmd_vel: Endpoint GID変更')
+    return gid, not unknown
+
+
 def preflight(nav):
     import rclpy
     from sensor_msgs.msg import LaserScan
@@ -76,12 +97,22 @@ def preflight(nav):
         for topic in ('/scan3','/hokuyo_scan'):
             node.create_subscription(LaserScan, topic, lambda m,t=topic:
                 scans.update({t:time.monotonic()}) if len(m.ranges) else None, qos_profile_sensor_data)
+        mux_gid, identified = None, False
         end = time.monotonic()+3
         while time.monotonic() < end:
             rclpy.spin_once(node,timeout_sec=.1)
-            nodes, bad = graph_snapshot(node, nav, False)
-            require(not bad, '起動競合 '+str(bad))
+            if not nav:
+                nodes, bad = graph_snapshot(node, False, False)
+                require(not bad, '起動競合 '+str(bad))
+                continue
+            endpoints = []
+            nodes, bad = graph_snapshot(node, True, False, cmd_vel_info=endpoints)
+            mux_gid, resolved = _mux_sample(endpoints, bad, mux_gid)
+            if resolved and not identified:
+                require(time.monotonic() <= end, '/cmd_vel: 識別時間超過')
+            identified = resolved
         if nav:
+            require(identified, '/cmd_vel: 期限内に単一の /twist_mux を確認できません')
             require(all('/'+name in nodes for name in BASE_NODES), '実機基本の接続不足')
             require(len(scans)==2 and time.monotonic()-min(scans.values()) < 2, 'LiDAR未確認')
             actual_driver(launch_process('roboteq.launch.py'), OVERLAY)
