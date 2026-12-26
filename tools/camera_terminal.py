@@ -201,6 +201,8 @@ class Camera(Node):
             return 'absence'
         if not self.journal.evidence_saved(status['event']):
             return 'saving'
+        if getattr(self, 'corridor', None) and not self.corridor.completion_allowed(status):
+            return 'notification_wait'
         return status.get('completion_blocker')
 
     def request_hold(self, pause):

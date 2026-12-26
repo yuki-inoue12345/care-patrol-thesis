@@ -223,6 +223,14 @@ def projection(cfg, shape, box, scan, captured, now, *, prev_distance=None):
     return hit
 
 
+def distance_reference(cfg, default='camera'):
+    """Read either historical spelling. Conflicting origins invalidate the measurement."""
+    ref = cfg.get('distance_ref', cfg.get('stop_distance_ref', default))
+    if ref not in ('camera', 'bumper') or cfg.get('stop_distance_ref', ref) != ref:
+        raise ValueError('distance_ref / stop_distance_ref が不正または不一致です')
+    return ref
+
+
 def stop_geometry(cfg):
     """Compute stop request thresholds across all 4 robot coordinate origins.
 
@@ -232,11 +240,11 @@ def stop_geometry(cfg):
     """
     camera = Camera(**cfg.get('camera', {}))
     target_m = float(cfg.get('target_m', 1.8))
-    distance_ref = cfg.get('distance_ref', 'camera')
-    if distance_ref not in ('camera', 'bumper'):
-        raise ValueError(f'unsupported distance_ref: {distance_ref}')
+    distance_ref = distance_reference(cfg)
     front_bumper_x = float(cfg.get('front_bumper_x', FRONT_BUMPER_X))
-    bumper_offset_m = max(0.0, front_bumper_x - camera.x) if distance_ref == 'bumper' else 0.0
+    if not all(map(math.isfinite, (front_bumper_x, camera.x))):
+        raise ValueError('invalid sensor origin')
+    bumper_offset_m = front_bumper_x - camera.x if distance_ref == 'bumper' else 0.0
     speed_m_s = float(cfg.get('speed_m_s', 0.15))
     latency_s = float(cfg['latency_s'])
     brake_m = float(cfg['brake_m'])
@@ -341,8 +349,12 @@ class TemporaryLossGuard:
 
 
 def decide(people, distance, verdict, missing, threshold, *, passed_match=False):
-    if any(p['priority'] for p in people):
+    if people and all(p['priority'] for p in people):
         return 'priority'
+    if any(p['priority'] for p in people):
+        # Do not let a priority notification exempt a second person from stopping.
+        normal = [p for p in people if not p['priority']]
+        return 'stop' if decide(normal, distance, verdict, missing, threshold) == 'stop' else 'hold'
     if not people:
         if passed_match:
             return 'clear'
@@ -392,6 +404,9 @@ def response(data, present, threshold, elapsed, *, hold_mode='fault'):
     if not (0 <= d['age'] <= 0.5 and abs(d['skew']) <= 0.05 and elapsed - d['skew'] <= 0.5
             and 0.035 <= d['width'] <= 0.85 and d['points'] >= 4 and d['m'] > 0):
         return 'fault'
+    if action == 'clear' and data.get('completed') is True:
+        # Suppress the interaction only. A close re-detection still needs a safety stop.
+        return 'continue' if d['m'] > threshold else 'stop'
     if action == 'match' or action == 'far' and d['m'] > threshold:
         return 'continue'
     return 'stop' if action == 'stop' else 'fault'

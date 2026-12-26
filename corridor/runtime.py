@@ -45,7 +45,11 @@ class Runtime:
         self.patrol_cycle = 0
         self.geometry = stop_geometry(cfg)
         self.threshold = limit(cfg)
-        self.rows = a.load_uniforms(cfg.get('uniforms')) if cfg.get('uniforms') else []
+        # Same JSON array as vision_lab.gui.Lab.store(). Never rewrite the registry.
+        registry = Path(cfg.get('uniforms') or a.STORE).expanduser()
+        if not registry.is_absolute():
+            raise ValueError('服装登録には絶対パスを指定してください')
+        self.rows = a.load(registry)
         self.lock = threading.Lock()
         self.loss_guard = TemporaryLossGuard(max_hold_s=float(cfg.get('max_hold_s', 1.5)))
         import os as _os
@@ -147,7 +151,7 @@ class Runtime:
         self.completed_encounters = OrderedDict()
         self.fall_notified_tracks = set()
         self._consumed_resume_ids = OrderedDict()
-        self.log('開始', voice='VOICEVOX:ずんだもん', threshold=self.threshold,
+        self.log('開始', uniform_count=len(self.rows), voice='VOICEVOX:ずんだもん', threshold=self.threshold,
                  geometry=self.geometry, uniform_mode=self.uniform_mode,
                  camera=cfg.get('camera', {}))
 
@@ -418,9 +422,9 @@ class Runtime:
 
         self.notifier.enqueue(payload, internal_audit=internal_audit, priority=False, on_accepted=_accepted)
 
-    def _send_fall_priority_notification(self, image, people, now):
-        one = people[0] if people else None
-        track_id = one['track'] if one and one.get('track') else f'anon-{self.index}'
+    def _send_fall_priority_notification(self, image, one, person_count):
+        track_id = one.get('track') or f"anon-{one['id']}"
+        distance = self.distance if person_count == 1 else None
         fall_key = (self.patrol_cycle, track_id, self.index)
         if fall_key in self.fall_notified_tracks:
             return
@@ -443,8 +447,8 @@ class Runtime:
 
         evidence = dict(
             aspect=round(float(one['aspect']), 3) if one and 'aspect' in one else None,
-            distance_m=round(float(self.distance['m']), 3) if self.distance else None,
-            lidar_width=round(float(self.distance['width']), 3) if self.distance else None,
+            distance_m=round(float(distance['m']), 3) if distance else None,
+            lidar_width=round(float(distance['width']), 3) if distance else None,
         )
         payload, internal_audit = build_staff_notification(
             encounter_id=enc_id,
@@ -458,7 +462,7 @@ class Runtime:
             detected_at_ns=det_ns,
             notification_created_at_ns=time.time_ns(),
             track_id=track_id,
-            person_count=len(people),
+            person_count=person_count,
             fall_suspect=True,
             fall_evidence=evidence,
         )
@@ -524,8 +528,18 @@ class Runtime:
                      priority=a.suspect(p, None), confidence=float(b.confidence))
             people.append(p)
         self.last_person_count = len(people)
+        normal = [p for p in people if not p['priority']]
+        falls = [p for p in people if p['priority']]
+        # Preserve the single normal track when an independent wide box appears.
+        # Tracks still rejects overlap and ambiguous normal groups.
+        for i, p in enumerate(sorted(falls, key=lambda x: x['cx']), 2):
+            p['id'] = i
+        if len(normal) == 1:
+            normal[0]['id'] = 1
         self.tracks.update(image, people, stamp)
-        one = people[0] if len(people) == 1 and obs.count == 1 else None
+        one = normal[0] if len(normal) == 1 and obs.count == len(people) else None
+        if not normal and len(people) == 1 and obs.count == 1:
+            one = people[0]
         old = self.track
         prev_verdict = self.verdict
         prev_distance = self.distance['m'] if self.distance else None
@@ -598,19 +612,23 @@ class Runtime:
             self.last_person = None
         decision = decide(people, self.distance, self.verdict, old is not None,
                           self.threshold, passed_match=passed_match)
-        if decision != 'priority':
-            if (obs.count != len(people) or obs.detected and not people or
-                    old and old != self.track and people or not 0 <= now - stamp <= .5):
-                decision = 'hold'
-            elif one and self._is_recently_completed(self.track, index, now, position=self.position, xyxy=one.get('xyxy')):
-                decision = 'clear'
-                self.log('対応済み人物・再停止抑止', track=self.track)
+        completed = False
+        if (obs.count != len(people) or obs.detected and not people or not 0 <= now - stamp <= .5
+                or decision != 'priority' and old and old != self.track and people):
+            decision = 'hold'
+        elif (len(people) == 1 and one and decision in ('far', 'stop', 'match')
+              and self._is_recently_completed(self.track, index, now, position=self.position, xyxy=one['xyxy'])):
+            completed = True
+            decision = 'clear'
+            self.log('対応済み人物・重複声かけ抑止', track=self.track)
         loss_state = self.loss_guard.observe(decision != 'hold', now)
         self.streak = self.streak + 1 if decision == 'priority' and self.track == old else int(decision == 'priority')
         if decision == 'priority':
             if self.streak == 1:
                 self.log('転倒疑い・優先確認', distance=self.distance)
-            self._send_fall_priority_notification(image, people, now)
+        for person in people:
+            if person['priority']:
+                self._send_fall_priority_notification(image, person, len(people))
         if (decision == 'far' and one['clear'] and self.rows and phase == 'running'
                 and not self.busy
                 and a.needs_second_inference(self.rows, self.samples, mode=self.uniform_mode)):
@@ -619,7 +637,8 @@ class Runtime:
         self.pending.append((event, self.track, decision, self.distance))
         self.log('観測', event=event, capture=stamp, people=people, distance=self.distance,
                  decision=decision, verdict=self.verdict, loss_state=loss_state, wide_frames=self.streak)
-        return dict(action=decision, distance=self.distance, threshold=self.threshold, loss_state=loss_state)
+        return dict(action=decision, distance=self.distance, threshold=self.threshold,
+                    loss_state=loss_state, completed=completed)
 
     def request_staff_resume(self, now=None, *, encounter_id=None):
         """Record an operator/staff early resume request (does NOT bypass Follower safety checks)."""
@@ -664,6 +683,17 @@ class Runtime:
                 self._record_consumed_resume_id(req_id)
                 outcomes.append((req_id, 'consumed', 'duplicate_already_requested'))
         return outcomes
+
+    def completion_allowed(self, status):
+        """Only the current normal encounter requires the notification handshake."""
+        event = status.get('event')
+        key = (event, status.get('window'), status.get('area_session'))
+        if self.audio.key is None:
+            # Manual stops and safety-only holds have no normal notification.
+            return bool(event and (event.startswith('manual_') or
+                        self.bound and self.bound[0] == event and self.bound[2] != 'stop'))
+        return bool(self.audio.key == key == self.notified_key and self.notified_at is not None
+                    and self.audio.stream_a_done and self.pending_resume_request())
 
     def pending_resume_request(self):
         """Return True when a valid resume request (60s timer or staff) awaits Camera.complete() safety check."""

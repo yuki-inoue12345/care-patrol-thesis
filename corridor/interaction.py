@@ -40,7 +40,11 @@ def _minor_clipping_only(quality):
         return False
     reason = str(quality.get('reason', '')).lower()
     clip_ratio = float(quality.get('clip_ratio', 0.0) or 0.0)
-    clipped = int(quality.get('clipped', 0) or 0)
+    clipped = int(quality.get('clips', quality.get('clipped', 0)) or 0)
+    if 'clips' in quality:
+        if quality.get('rate') != 16000 or quality.get('channels') != 1 or clipped <= 0:
+            return False
+        clip_ratio = max(clip_ratio, clipped / (20 * 16000))
     return (
         ('clip' in reason or clipped > 0)
         and clip_ratio < 0.05

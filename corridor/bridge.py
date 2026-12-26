@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import time
 
-from .policy import limit, stop_geometry
+from .policy import distance_reference, limit, stop_geometry
 
 # Each hash requires a new site review including latency, geometry and braking.
 REVIEWED = frozenset()
@@ -41,15 +41,9 @@ def apply_gui_stop_distance(cfg, selection_dict=None):
     if not isinstance(selection_dict, dict):
         raise ValueError('selection.json の形式が不正です')
 
-    approved_ref = str(updated.get('stop_distance_ref', 'bumper'))
-    if approved_ref not in ('bumper', 'camera'):
-        raise ValueError(f'承認済み設定の stop_distance_ref が不正です: {approved_ref}')
-    if 'stop_distance_ref' in selection_dict and selection_dict['stop_distance_ref'] is not None:
-        req_ref = str(selection_dict['stop_distance_ref'])
-        if req_ref != approved_ref:
-            raise ValueError(
-                f'承認済み基準点({approved_ref})から({req_ref})への変更は禁止です（再監査・ハッシュ更新が必要）'
-            )
+    approved_ref = distance_reference(updated, default='bumper')
+    if distance_reference(selection_dict, default=approved_ref) != approved_ref:
+        raise ValueError('承認済み停止距離基準点の変更は禁止です')
 
     base_target = float(updated.get('target_m', updated.get('stop_target_m', 1.0)))
     raw_target = selection_dict.get('stop_target_m', base_target)
@@ -81,7 +75,7 @@ def apply_gui_stop_distance(cfg, selection_dict=None):
         )
 
     updated['target_m'] = target_m
-    updated['stop_distance_ref'] = approved_ref
+    updated['distance_ref'] = updated['stop_distance_ref'] = approved_ref
     geom = stop_geometry(updated)
     if not math.isfinite(geom['camera_request_m']) or geom['camera_request_m'] <= 0:
         raise ValueError('GUI停止目標距離適用後の停止距離計算が不正です')

@@ -23,6 +23,9 @@ APPROVED = frozenset()
 NORMAL_SPEED_REVIEWED = False
 RELEASE = Path.home()/'.local/share/care_patrol/release'
 SOURCE = Path(__file__).resolve().parents[1]
+# Desktop entries and the audit subprocess can start in any working directory.
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
 
 
 def live_audit(plan, expected_map, seconds):
@@ -133,6 +136,7 @@ def worker(mode, out):
     f, c = commands(root, cfg, paths, out)
     os.environ['PYTHONPATH'] = str(paths['camera'].parent) + os.pathsep + os.environ.get('PYTHONPATH', '')
     if corridor_path:
+        os.environ['PYTHONPATH'] = str(SOURCE) + os.pathsep + os.environ['PYTHONPATH']
         sel_arg = str(out/'selection.json')
         f = [*f, '--corridor-config', corridor_path, '--selection-json', sel_arg]
         c = [*c, '--corridor-config', corridor_path, '--selection-json', sel_arg]
